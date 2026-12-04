@@ -58,9 +58,20 @@ def _reviewer_tokens():
             and type(token) is str and len(token) >= 32}
 
 
+def _authenticated_reviewer(authorization):
+    token = authorization[7:] if authorization and authorization.startswith("Bearer ") else ""
+    actor = next((name for name, expected in _reviewer_tokens().items()
+                  if token and hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8"))), None)
+    if actor is None:
+        raise HTTPException(403, "A configured reviewer credential is required.")
+    return actor
+
+
 def _call(operation):
     try:
         return operation()
+    except HTTPException:
+        raise
     except WorkflowConflict as exc:
         raise HTTPException(409, str(exc)) from None
     except LookupError:
@@ -128,8 +139,10 @@ def get_draft(shipment_id: str):
 
 
 @router.put("/v1/shipments/{shipment_id}/draft")
-def save_draft(shipment_id: str, body: DraftSave):
+def save_draft(shipment_id: str, body: DraftSave, authorization: str | None = Header(default=None)):
     def operation():
+        corrections = verify_dossier_sources(shipment_id, body.dossier)
+        actor = _authenticated_reviewer(authorization) if corrections else body.actor
         if body.dossier.context_catalog_evidence:
             body.dossier.context_catalog_reviewed_by = body.actor
         if body.dossier.location_catalog_evidence:
@@ -137,9 +150,8 @@ def save_draft(shipment_id: str, body: DraftSave):
         for record in [*body.dossier.invoices, *body.dossier.packing_lists, *body.dossier.transports,
                        *body.dossier.arrival_notices, *body.dossier.supporting_documents]:
             if record.meta.active_confirmed:
-                record.meta.reviewed_by = body.actor
-        verify_dossier_sources(shipment_id, body.dossier)
-        return WorkflowRepository().save_draft(shipment_id, body.dossier, body.expected_version, body.actor)
+                record.meta.reviewed_by = actor
+        return WorkflowRepository().save_draft(shipment_id, body.dossier, body.expected_version, actor)
     return _call(operation)
 
 
@@ -157,8 +169,8 @@ def check(shipment_id: str):
         if not draft:
             raise WorkflowConflict("Save a declaration dossier before checking.")
         dossier = DossierInput.model_validate(draft["dossier"])
-        verify_dossier_sources(shipment_id, dossier)
         before = source_fingerprint(shipment_id)
+        corrections = verify_dossier_sources(shipment_id, dossier, project_originals=True)
         # Client-supplied reviewer names/flags never establish authority.
         trusted_actors = frozenset(_reviewer_tokens())
         receipts = {row["exception_json"] for row in repo.authorizations(shipment_id) if row["accepted_by"] in trusted_actors}
@@ -166,7 +178,7 @@ def check(shipment_id: str):
         for exception in verified.exceptions:
             if exception.model_dump_json() not in receipts:
                 exception.authority_confirmed = False
-        report = run_checks(verified, authorized_acceptors=trusted_actors)
+        report = run_checks(verified, authorized_acceptors=trusted_actors, source_corrections=corrections)
         if before != source_fingerprint(shipment_id):
             raise WorkflowConflict("Source changed while checking; rerun.")
         report_id = repo.save_report(shipment_id, draft["version"], before, report)
@@ -191,6 +203,8 @@ def request_exception(shipment_id: str, body: ExceptionRequest):
         if finding is None or not finding.get("exception_values") or finding["accepted_exception_id"]:
             raise ValueError("This finding does not allow an exception request.")
         dossier = DossierInput.model_validate(draft["dossier"])
+        if verify_dossier_sources(shipment_id, dossier):
+            raise WorkflowConflict("Resolve proposed source corrections before requesting an exception.")
         exception = AcceptedException(
             exception_id=str(uuid4()), finding_key=body.finding_key, field_ids=[finding["field_id"]],
             document_ids=sorted({source["document_id"] for source in finding["source_values"]}),
@@ -205,11 +219,7 @@ def request_exception(shipment_id: str, body: ExceptionRequest):
 
 @router.post("/v1/shipments/{shipment_id}/exceptions/accept")
 def accept_exception(shipment_id: str, body: ExceptionAccept, authorization: str | None = Header(default=None)):
-    token = authorization[7:] if authorization and authorization.startswith("Bearer ") else ""
-    actor = next((name for name, expected in _reviewer_tokens().items()
-                  if token and hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8"))), None)
-    if actor is None:
-        raise HTTPException(403, "A configured reviewer credential is required; a client-supplied name is insufficient.")
+    actor = _authenticated_reviewer(authorization)
     def operation():
         from customs_ai.checks.engine import source_snapshot_hash
         from customs_ai.rules.engine import POLICY_VERSION
@@ -218,7 +228,8 @@ def accept_exception(shipment_id: str, body: ExceptionAccept, authorization: str
         if saved is None or saved["version"] != body.expected_version:
             raise WorkflowConflict("Draft changed; reload before accepting an exception.")
         dossier = DossierInput.model_validate(saved["dossier"])
-        verify_dossier_sources(shipment_id, dossier)
+        if verify_dossier_sources(shipment_id, dossier):
+            raise WorkflowConflict("Resolve proposed source corrections before accepting an exception.")
         matching = [item for item in dossier.exceptions if item.exception_id == body.exception_id]
         if len(matching) != 1:
             raise ValueError("Exception request must be uniquely identified.")

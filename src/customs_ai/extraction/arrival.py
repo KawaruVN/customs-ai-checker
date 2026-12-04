@@ -19,6 +19,7 @@ from customs_ai.extraction.enums import ExtractionStatus
 from customs_ai.extraction.mapper import parse_date, parse_decimal
 from customs_ai.extraction.models import ExtractionCandidate, ExtractionIssue
 from customs_ai.extraction.packing_headers import DeterministicPackingHeaderExtractor, _Observation
+from customs_ai.extraction.workflow_evidence import explicit_bill_hierarchy
 from customs_ai.parsers.models import ParsedPdfDocument, ParsedWorkbook
 from customs_ai.vision.evaluator import TextQualityEvaluator
 
@@ -45,6 +46,8 @@ _TITLES = frozenset({"ARRIVAL NOTICE", "THÔNG BÁO HÀNG ĐẾN", "GIẤY BÁO 
 _OTHER_TITLES = frozenset({"COMMERCIAL INVOICE", "PACKING LIST", "AIR WAYBILL", "BILL OF LADING", "SEA WAYBILL", "CARGO MANIFEST"})
 _NUMERIC = frozenset({"actual_pieces", "gross_weight", "net_weight", "chargeable_weight"})
 _DATES = frozenset({"eta", "actual_arrival"})
+_WEIGHT_LABEL = r"(?:GROSS|NET|CHARGEABLE)\s+WEIGHT"
+_COMBINED_WEIGHTS = re.compile(rf"^(?:ACTUAL\s+)?{_WEIGHT_LABEL}\s*[/&|]\s*{_WEIGHT_LABEL}(?:\s|[:：]|$)")
 
 
 def _issue(code, path=None):
@@ -135,6 +138,12 @@ class DeterministicArrivalExtractor(DeterministicPackingHeaderExtractor):
                 empty.meta.requires_review = True
                 return ArrivalExtractionResult(arrival_notice=empty, status=ExtractionStatus.NEEDS_REVIEW,
                                                issues=[_issue("ARRIVAL_KIND_NOT_ESTABLISHED")])
+            if any(_COMBINED_WEIGHTS.match(line) for line in lines):
+                issues.append(_issue("AMBIGUOUS_ARRIVAL_VALUE", "gross_weight"))
+            hierarchy = explicit_bill_hierarchy(document)
+            if hierarchy:
+                source_meta.hierarchy = hierarchy
+                issues.append(_issue("ARRIVAL_HIERARCHY_REQUIRES_SCOPE_MAPPING", "bill_number"))
             if isinstance(document, ParsedWorkbook):
                 self._workbook(document, observations, issues)
             else:

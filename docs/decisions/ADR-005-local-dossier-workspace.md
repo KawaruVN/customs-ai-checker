@@ -26,9 +26,17 @@ source and draft changes make prior reports stale.
 The existing transport classifier is a routing hint. The transport service
 requires independent safe source content to establish B/L or AWB and refuses
 Arrival Notice, standalone manifest, Sea Waybill and conflicting kind evidence.
-Document bytes and stored extraction evidence govern EXTRACTED claims. Operator
-corrections use MANUAL origin and record the actor and source document. The
-structured declaration intake accepts MANUAL fields without extraction claims.
+Document bytes and stored extraction evidence govern EXTRACTED claims. A reviewer
+credential is required to save a proposal that changes or deletes extracted fields.
+Manual proposals are recorded in the draft without physical extraction claims.
+The checker reads the original fields and blocks readiness while a proposal remains
+unresolved. Structured declaration intake accepts MANUAL fields without extraction claims.
+
+Packing List totals are reconciled with AN at the same scope. Gross-weight unit
+evidence for the Packing List and transport document is parsed separately from
+the original file on the same sheet or page as gross weight. The canonical models
+and extraction envelopes retain their existing shapes. Explicit master/house
+labels require a scope mapping beyond this workspace and prevent readiness.
 
 The loopback workspace assumes trusted local operators and local file access.
 Exception acceptance additionally requires a configured reviewer credential.

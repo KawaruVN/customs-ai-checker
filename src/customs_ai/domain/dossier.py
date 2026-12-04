@@ -121,6 +121,7 @@ class InvoiceEvidence(SourceEvidence):
 
 class PackingEvidence(SourceEvidence):
     packing_list: PackingList
+    weight_unit: CanonicalField[str] | None = None
 
 
 class TransportEvidence(SourceEvidence):

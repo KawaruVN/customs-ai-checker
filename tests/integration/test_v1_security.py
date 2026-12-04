@@ -46,7 +46,7 @@ def client():
         yield value
 
 
-def seed(client, mode="AIR", *, transport_title=None):
+def seed(client, mode="AIR", *, transport_title=None, buyer_id=None, exporter_disagrees=False, reference_field=None):
     """Persist trusted synthetic extraction fixtures, then test the HTTP boundary.
 
     This deliberately isolates draft/check security from extraction algorithms;
@@ -55,6 +55,13 @@ def seed(client, mode="AIR", *, transport_title=None):
     shipment = workspace.create(client, mode)
     dossier = checking.case(mode)
     dossier.scope = shipment
+    if buyer_id:
+        dossier.invoices[0].invoice.buyer.tax_id = checking.source(buyer_id, "INV")
+    if exporter_disagrees:
+        dossier.invoices[0].invoice.seller.tax_id = checking.source("ACTUAL-SELLER-OTHER-ROLE", "INV")
+        dossier.transports[0].transport_document.shipper.tax_id = checking.source("ACTUAL-SHIPPER-OTHER-ROLE", "BILL")
+    if reference_field:
+        setattr(dossier.transports[0].transport_document, reference_field, [checking.source("EXPLICIT-REF-0001", "BILL")])
     records = [*dossier.invoices, *dossier.packing_lists, *dossier.transports, *dossier.arrival_notices]
     sources = SourceDocumentRepository()
     storage = DocumentExtractionRepository()
@@ -89,7 +96,9 @@ def seed(client, mode="AIR", *, transport_title=None):
             meta.extraction_id = stored["meta"]["extraction_id"]
     # Existing TransportDocument has no source unit field. The local operator's
     # explicit reviewed observation is MANUAL, never a forged EXTRACTED fact.
-    dossier.transports[0].weight_unit.origin = ValueOrigin.MANUAL
+    for record in [*dossier.transports, *dossier.packing_lists]:
+        record.weight_unit = checking.manual("KG")
+        record.weight_unit.source_document_id = record.meta.document_id
     return shipment, dossier
 
 
@@ -109,11 +118,12 @@ def test_complete_reviewed_dossier_is_reachable_through_http_without_forged_unit
     shipment, checked = saved_checked(client, mode)
     assert checked["report"]["declaration_compliance"] == "PASS"
     stored = client.get(f"/v1/shipments/{shipment}/draft").json()["dossier"]
-    assert stored["transports"][0]["weight_unit"]["origin"] == "MANUAL"
+    assert stored["transports"][0]["weight_unit"]["origin"] == "EXTRACTED"
+    assert stored["transports"][0]["weight_unit"]["page"] == 1
     assert stored["transports"][0]["meta"]["reviewed_by"] == "local-reviewer"
 
 
-def test_air_golden_dossier_from_native_files_through_correction_and_recheck(client):
+def native_air(client, *, packing_pieces="2", packing_gross="113", awb_gross="113.00", house_marker=False):
     shipment = workspace.create(client)
     base = f"/v1/shipments/{shipment}"
     uploaded = {}
@@ -139,15 +149,15 @@ def test_air_golden_dossier_from_native_files_through_correction_and_recheck(cli
     ])
     upload_book("packing.xlsx", [
         ["PACKING LIST"], ["PACKING LIST NO", "000002"], ["INVOICE NO", "000INV"],
-        ["TOTAL PACKAGES", "2"], ["TOTAL GROSS WEIGHT", "113"], [],
-        ["ITEM CODE", "DESCRIPTION", "QTY", "UNIT"], ["000P", "Pump", "2", "PCS"],
+        ["TOTAL PACKAGES", packing_pieces], ["TOTAL GROSS WEIGHT", packing_gross], ["PACKAGE TYPE", "PCS"],
+        ["WEIGHT UNIT", "KG"], [], ["ITEM CODE", "DESCRIPTION", "QTY", "UNIT"], ["000P", "Pump", "2", "PCS"],
     ])
     uploaded.update([workspace.upload(client, shipment, [
         "AIR WAYBILL", "AWB NO: 000BILL", "SHIPPER TAX ID: 000456", "CONSIGNEE TAX ID: 000123",
-        "NO. OF PIECES: 2", "PACKAGE TYPE: PCS", "GROSS WEIGHT: 113.00", "WEIGHT UNIT: KG",
+        "NO. OF PIECES: 2", "PACKAGE TYPE: PCS", f"GROSS WEIGHT: {awb_gross}", "WEIGHT UNIT: KG",
         "FLIGHT NO: XX123", "ETA: 2026-01-04",
     ], "awb.pdf"), workspace.upload(client, shipment, [
-        "ARRIVAL NOTICE", "AWB NO: 000BILL", "ACTUAL PIECES: 2", "PACKAGE TYPE: PCS",
+        "ARRIVAL NOTICE", ("HAWB NO: 000BILL" if house_marker else "AWB NO: 000BILL"), "ACTUAL PIECES: 2", "PACKAGE TYPE: PCS",
         "GROSS WEIGHT: 113.00", "WEIGHT UNIT: KG", "FLIGHT NO: XX123", "ETA: 2026-01-04",
         "ACTUAL ARRIVAL DATE: 2026-01-05", "NOTIFY PARTY TAX ID: 000123",
     ], "an.pdf")])
@@ -157,7 +167,8 @@ def test_air_golden_dossier_from_native_files_through_correction_and_recheck(cli
     }, processed["outcomes"]
     candidate = DossierInput.model_validate(processed["candidate"])
     assert candidate.invoices[0].invoice.items[0].item_code.cell == "B11"
-    assert candidate.packing_lists[0].packing_list.items[0].item_code.cell == "A8"
+    assert candidate.packing_lists[0].packing_list.items[0].item_code.cell == "A10"
+    assert candidate.packing_lists[0].weight_unit.cell == "B7"
     assert candidate.arrival_notices[0].gross_weight.page == 1
 
     dossier = checking.case()
@@ -171,10 +182,12 @@ def test_air_golden_dossier_from_native_files_through_correction_and_recheck(cli
         record.meta.active_evidence = "Operator compared all original synthetic documents and confirmed same lot"
         record.meta.requires_review = False
         setattr(dossier, family, records)
-    transport = dossier.transports[0]
-    transport.weight_unit = checking.manual("KG")
-    transport.weight_unit.source_document_id = transport.meta.document_id
     dossier.declaration.flight = checking.manual("XX123")
+    return shipment, base, dossier, uploaded
+
+
+def test_air_golden_dossier_from_native_files_through_correction_and_recheck(client):
+    shipment, base, dossier, uploaded = native_air(client)
     dossier.declaration.gross_weight = checking.manual(checking.Decimal("108"))
     saved = workspace.save(client, shipment, dossier.model_dump(mode="json"))
     assert saved.status_code == 200, saved.text
@@ -194,6 +207,61 @@ def test_air_golden_dossier_from_native_files_through_correction_and_recheck(cli
     assert client.get(base + "/export").json()["effective_readiness"] == "READY"
     for doc_id, original in uploaded.items():
         assert Path(SourceDocumentRepository().get_by_document_id(doc_id).stored_path).read_bytes() == original
+
+
+def test_native_packing_totals_conflict_keeps_both_original_values_and_blocks(client):
+    shipment, base, dossier, _ = native_air(client, packing_pieces="7", packing_gross="999")
+    assert workspace.save(client, shipment, dossier.model_dump(mode="json")).status_code == 200
+    checked = client.post(base + "/checks").json()["report"]
+    assert checked["readiness"] == "BLOCK" and checked["document_reconciliation"] == "OPEN"
+    findings = {row["finding_key"]: row for row in checked["checks"]}
+    assert findings["DF-03:packing-totals"]["status"] == "ERROR"
+    weight = findings["DF-04:packing-totals"]
+    assert weight["status"] == "ERROR"
+    assert [(s["raw_value"].strip(), s["page"], s["cell"]) for s in weight["source_values"] if s["field_path"] == "gross_weight"] == [
+        ("999", None, "B5"), ("113.00", 1, None),
+    ]
+
+
+def test_explicit_house_label_cannot_be_downgraded_to_direct_by_client(client):
+    shipment, _, dossier, _ = native_air(client, house_marker=True)
+    response = workspace.save(client, shipment, dossier.model_dump(mode="json"))
+    assert response.status_code == 409, response.text
+    assert "master or house Arrival Notice" in response.json()["detail"]
+
+
+def test_source_proposal_requires_credential_and_cannot_erase_original_awb_an_conflict(client, monkeypatch):
+    token = "synthetic-source-review-token-" + "1" * 32
+    monkeypatch.setenv("CHECKER_REVIEWER_TOKENS", json.dumps({"Authenticated Reviewer": token}))
+    shipment, base, dossier, _ = native_air(client, awb_gross="108.00")
+    dossier.declaration.gross_weight = checking.manual(checking.Decimal("108"))
+    first = workspace.save(client, shipment, dossier.model_dump(mode="json"))
+    assert first.status_code == 200, first.text
+    data = first.json()["dossier"]
+    an = data["arrival_notices"][0]
+    proposal = checking.manual(checking.Decimal("108")).model_dump(mode="json")
+    proposal["source_document_id"] = an["meta"]["document_id"]
+    an["gross_weight"] = {**proposal, "page": 1, "raw_value": "108"}
+    auth = {"Authorization": "Bearer " + token}
+
+    def save_proposal(headers):
+        return client.put(base + "/draft", json={"expected_version": 1, "actor": "untrusted-name", "dossier": data}, headers=headers)
+
+    assert save_proposal(auth).status_code == 422
+    an["gross_weight"] = proposal
+    assert save_proposal({}).status_code == 403
+    assert client.get(base + "/draft").json()["version"] == 1
+    accepted = save_proposal(auth)
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["actor"] == "Authenticated Reviewer"
+    checked = client.post(base + "/checks").json()["report"]
+    assert checked["readiness"] == "BLOCK" and checked["document_reconciliation"] == "OPEN"
+    finding = next(row for row in checked["checks"] if row["field_id"] == "SOURCE-CORRECTION")
+    assert finding["status"] == "NOT_CHECKED"
+    assert finding["source_values"][0]["raw_value"].strip() == "113.00"
+    assert finding["source_values"][0]["page"] == 1
+    assert finding["calculation"]["proposed_value"] == "108"
+    assert token not in client.get(base + "/export").text
 
 
 def test_additional_unprocessed_document_stales_report_and_cannot_be_silently_ignored(client):
@@ -240,7 +308,7 @@ def test_source_gate_code_change_invalidates_a_saved_ready_report(client, monkey
 
 def test_client_cannot_forge_extracted_transport_unit(client):
     shipment, dossier = seed(client)
-    dossier.transports[0].weight_unit.origin = ValueOrigin.EXTRACTED
+    dossier.transports[0].weight_unit = checking.source("KG", "BILL")
     response = workspace.save(client, shipment, dossier.model_dump(mode="json"))
     assert response.status_code == 422
 
@@ -266,9 +334,7 @@ def test_old_report_remains_stale_when_current_draft_changes_catalog(client):
 
 def test_claiming_allowlisted_acceptor_name_does_not_authenticate_exception(client, monkeypatch):
     monkeypatch.setenv("CHECKER_AUTHORIZED_ACCEPTORS", "Owner")
-    shipment, dossier = seed(client)
-    dossier.invoices[0].invoice.buyer.tax_id.origin = ValueOrigin.MANUAL
-    dossier.invoices[0].invoice.buyer.tax_id.normalized_value = "LEGITIMATELY-DIFFERENT-BUYER"
+    shipment, dossier = seed(client, buyer_id="LEGITIMATELY-DIFFERENT-BUYER")
     first = workspace.save(client, shipment, dossier.model_dump(mode="json"))
     assert first.status_code == 200, first.text
     first_check = client.post(f"/v1/shipments/{shipment}/checks")
@@ -337,10 +403,7 @@ def test_relabeling_old_transport_metadata_cannot_establish_air_waybill_evidence
 
 def exception_request(client):
     """Save a genuine, otherwise eligible cross-role discrepancy request."""
-    shipment, dossier = seed(client)
-    buyer = dossier.invoices[0].invoice.buyer.tax_id
-    buyer.origin = ValueOrigin.MANUAL
-    buyer.normalized_value = "BUYER-OTHER-ROLE"
+    shipment, dossier = seed(client, buyer_id="BUYER-OTHER-ROLE")
     assert workspace.save(client, shipment, dossier.model_dump(mode="json")).status_code == 200
     checked = client.post(f"/v1/shipments/{shipment}/checks")
     assert checked.status_code == 200, checked.text
@@ -387,10 +450,7 @@ def test_exception_acceptance_requires_real_credential_and_records_authenticated
 def test_exception_request_binds_current_report_and_requires_separate_acceptance(client, monkeypatch):
     token = "synthetic-review-credential-" + "3" * 32
     monkeypatch.setenv("CHECKER_REVIEWER_TOKENS", json.dumps({"Reviewer": token}))
-    shipment, dossier = seed(client)
-    buyer = dossier.invoices[0].invoice.buyer.tax_id
-    buyer.origin = ValueOrigin.MANUAL
-    buyer.normalized_value = "DIFFERENT-BUYER"
+    shipment, dossier = seed(client, buyer_id="DIFFERENT-BUYER")
     assert workspace.save(client, shipment, dossier.model_dump(mode="json")).status_code == 200
     base = f"/v1/shipments/{shipment}"
     report = client.post(base + "/checks").json()
@@ -429,7 +489,7 @@ def test_attested_exception_cannot_be_replayed_after_payload_or_authority_change
         if mutation == "changed_reason":
             saved["dossier"]["exceptions"][0]["reason"] = "Different rationale never attested by reviewer"
         else:
-            saved["dossier"]["invoices"][0]["invoice"]["buyer"]["tax_id"]["normalized_value"] = "ANOTHER-BUYER"
+            saved["dossier"]["declaration"]["canonical"]["importer"]["tax_id"] = checking.manual("ANOTHER-IMPORTER").model_dump(mode="json")
         response = workspace.save(client, shipment, saved["dossier"], version=saved["version"])
         assert response.status_code == 200, response.text
     old = client.get(f"/v1/shipments/{shipment}/report").json()
@@ -467,10 +527,7 @@ def test_rule_registry_byte_change_invalidates_existing_report(client, monkeypat
 
 @pytest.mark.parametrize("field", ["container_numbers", "seal_numbers"])
 def test_explicit_bill_references_cannot_be_treated_as_inapplicable_air_coverage(client, field):
-    shipment, dossier = seed(client, "AIR")
-    reference = checking.manual("EXPLICIT-REF-0001")
-    reference.source_document_id = "BILL"
-    setattr(dossier.transports[0].transport_document, field, [reference])
+    shipment, dossier = seed(client, "AIR", reference_field=field)
     saved = workspace.save(client, shipment, dossier.model_dump(mode="json"))
     assert saved.status_code == 200, saved.text
     checked = client.post(f"/v1/shipments/{shipment}/checks")
@@ -515,13 +572,7 @@ def test_client_cannot_relabel_all_evidence_as_an_unrelated_shipment_scope(clien
 
 
 def test_exporter_disagreement_with_explicit_seller_and_shipper_cannot_be_silent_pass(client):
-    shipment, dossier = seed(client)
-    seller = checking.manual("ACTUAL-SELLER-OTHER-ROLE")
-    seller.source_document_id = "INV"
-    shipper = checking.manual("ACTUAL-SHIPPER-OTHER-ROLE")
-    shipper.source_document_id = "BILL"
-    dossier.invoices[0].invoice.seller = checking.Party(tax_id=seller)
-    dossier.transports[0].transport_document.shipper = checking.Party(tax_id=shipper)
+    shipment, dossier = seed(client, exporter_disagrees=True)
     response = workspace.save(client, shipment, dossier.model_dump(mode="json"))
     assert response.status_code == 200, response.text
     checked = client.post(f"/v1/shipments/{shipment}/checks")

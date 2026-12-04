@@ -150,7 +150,7 @@ def _packing_invoice_refs(record):
     return {normalize_identifier(value(item)) for item in record.packing_list.invoice_references}
 
 
-def run_checks(dossier: DossierInput, *, authorized_acceptors: frozenset[str] = frozenset()) -> CheckReport:
+def run_checks(dossier: DossierInput, *, authorized_acceptors: frozenset[str] = frozenset(), source_corrections=()) -> CheckReport:
     # Revalidate caller mutations instead of trusting mutable model instances.
     dossier = DossierInput.model_validate(dossier.model_dump(mode="python", warnings="error"))
     findings: list[CheckFinding] = []
@@ -214,6 +214,20 @@ def run_checks(dossier: DossierInput, *, authorized_acceptors: frozenset[str] = 
     records = [*dossier.invoices, *dossier.packing_lists, *dossier.transports, *dossier.arrival_notices]
     invalid = [r for r in records if not _eligible(r, dossier.scope)]
     add("SOURCE-GATES", "C", "ERROR" if invalid else "PASS", "Every supplied source must have active revision evidence, source hash/extraction identity and exact shipment scope.", rule="OP-GATE-01")
+    for correction in source_corrections:
+        original = correction["original"]
+        proposal = correction["proposed"]
+        observed = SourceValue(
+            document_id=correction["document_id"], extraction_id=correction["extraction_id"],
+            field_path=correction["field_path"], raw_value=original["raw_value"],
+            value=original["normalized_value"], source_hash=correction["source_hash"],
+            origin=original["origin"], page=original["page"], sheet=original["sheet"], cell=original["cell"],
+        ) if original else None
+        add("SOURCE-CORRECTION", "C", "NOT_CHECKED",
+            "Source correction is an audit proposal. Reconcile or reprocess the original before relying on changed facts.",
+            rule="OP-GATE-01", sources=[observed],
+            calculation={"source_document_id": correction["document_id"], "field_path": correction["field_path"],
+                         "proposed_value": proposal["normalized_value"] if proposal else None})
     nonnegative = []
     integral_counts = []
     for record in dossier.arrival_notices:
@@ -242,7 +256,7 @@ def run_checks(dossier: DossierInput, *, authorized_acceptors: frozenset[str] = 
         "Physical quantities and weights cannot be negative; piece/package counts must be whole numbers. Zero remains valid.", rule="DATA-NONNEGATIVE-01")
     if draft is None:
         add("DECLARATION", "C", "NOT_CHECKED", "No declaration draft was supplied.")
-    identity_ok = bool(bill and an and bill.meta.hierarchy == an.meta.hierarchy
+    identity_ok = bool(bill and an and bill.meta.hierarchy == an.meta.hierarchy == "DIRECT"
                        and _trusted(bill, bill.transport_document.document_number) and _trusted(an, an.bill_number)
                        and normalize_identifier(value(bill.transport_document.document_number)) == normalize_identifier(value(an.bill_number)))
     add("DF-01", "A", "PASS" if identity_ok else "ERROR", "AN and Bill must identify the actual same lot and hierarchy; master/house mapping is never guessed.",
@@ -311,6 +325,49 @@ def run_checks(dossier: DossierInput, *, authorized_acceptors: frozenset[str] = 
         add(fid, "B", status, "Required actual pieces/gross source is AN for AIR without an extra weigh-ticket prerequisite; SEA Bill totals require AN agreement.",
             rule="OP-AIR-01" if dossier.mode == "AIR" else "OP-SEA-02", declared=declared, sources=[source_an, source_bill, *unit_sources],
             required=an.meta.document_id if an and dossier.mode == "AIR" else bill.meta.document_id if eligible else None, expected=left if eligible else None, calculation=calculation)
+
+    pack_record = packing[0] if len(packing) == 1 and packing[0].meta.hierarchy == "DIRECT" else None
+    pack_doc = pack_record.packing_list if pack_record else None
+    pieces_id, weight_id = ("DF-03", "DF-04") if dossier.mode == "AIR" else ("DF-05", "DF-06")
+    pack_pieces = value(pack_doc.package_count) if pack_doc else None
+    an_pieces = value(an.actual_pieces) if an else None
+    pack_kind = normalize_unit(value(pack_doc.package_type)) if pack_doc else None
+    an_kind = normalize_unit(value(an.package_type)) if an else None
+    package_status = "NOT_CHECKED"
+    if pack_pieces is not None and an_pieces is not None and pack_kind and an_kind:
+        package_status = "PASS" if pack_pieces == an_pieces and pack_kind == an_kind else "ERROR"
+    add(pieces_id, "A", package_status,
+        "Packing List totals must match the Arrival Notice count and package kind at the same scope. Split lists require explicit aggregation evidence.",
+        key=f"{pieces_id}:packing-totals", required=an.meta.document_id if an else None, expected=an_pieces,
+        sources=[_source(pack_record, pack_doc, "package_count") if pack_record else None,
+                 _source(pack_record, pack_doc, "package_type") if pack_record else None,
+                 _source(an, an, "actual_pieces") if an else None,
+                 _source(an, an, "package_type") if an else None])
+    pack_unit = value(pack_record.weight_unit) if pack_record else None
+    an_unit = value(an.weight_unit) if an else None
+    pack_gross = weight_in_kg(value(pack_doc.gross_weight), pack_unit) if pack_doc else None
+    an_gross = weight_in_kg(value(an.gross_weight), an_unit) if an else None
+    weight_status = "NOT_CHECKED" if pack_gross is None or an_gross is None else "PASS" if pack_gross == an_gross else "ERROR"
+    add(weight_id, "A", weight_status,
+        "Packing List gross weight must reconcile to the Arrival Notice using explicit units and matching scope.",
+        key=f"{weight_id}:packing-totals", required=an.meta.document_id if an else None, expected=an_gross,
+        sources=[_source(pack_record, pack_doc, "gross_weight") if pack_record else None,
+                 _source(pack_record, pack_record, "weight_unit") if pack_record else None,
+                 _source(an, an, "gross_weight") if an else None, _source(an, an, "weight_unit") if an else None],
+        calculation={"operator": "WEIGHT_TO_KG", "factor_catalog": "weight-units:1", "rounding": "NONE",
+                     "source_units": {"Packing List": pack_unit, "AN": an_unit}})
+    for record, document, unit in [(r, r, value(r.weight_unit)) for r in notices] + [
+        (r, r.packing_list, value(r.weight_unit)) for r in packing
+    ]:
+        net = value(document.net_weight)
+        if net is None:
+            continue
+        gross = weight_in_kg(value(document.gross_weight), unit)
+        net_kg = weight_in_kg(net, unit)
+        add("WEIGHT-NET-GROSS", "A", "NOT_CHECKED" if gross is None or net_kg is None else "PASS" if net_kg <= gross else "ERROR",
+            "Net weight must not exceed gross weight on the same document and verified unit basis.",
+            key=f"net-gross:{record.meta.document_id}", sources=[
+                _source(record, document, "net_weight"), _source(record, document, "gross_weight"), _source(record, record, "weight_unit")])
 
     movement = ["vessel", "voyage"] if dossier.mode == "SEA" else ["flight"]
     for field in movement + ["eta"] + (["actual_arrival"] if dossier.require_actual_arrival else []):

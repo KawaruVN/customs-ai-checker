@@ -17,6 +17,7 @@ from customs_ai.domain.enums import ValueOrigin
 from customs_ai.domain.schema import CanonicalField, CanonicalShipment, Invoice, TransportDocument
 from customs_ai.extraction.arrival import extract_arrival_notice
 from customs_ai.extraction.enums import ExtractionStatus
+from customs_ai.extraction.workflow_evidence import read_weight_unit
 from customs_ai.parsers.excel import XlsxParser
 from customs_ai.parsers.models import ParsedPdfDocument, ParsedPdfPage
 
@@ -114,6 +115,26 @@ def test_exception_is_evidence_record_not_authorization_or_source_override():
         AcceptedException.model_validate(value.model_dump() | {"accepted_at": datetime(2026, 12, 3)})
     with pytest.raises(ValidationError):
         AcceptedException.model_validate(value.model_dump() | {"input_hash": "unbound"})
+
+
+def test_combined_an_weight_labels_are_never_silently_extracted():
+    result = extract_arrival_notice(pdf("ARRIVAL NOTICE\nAWB NO: 000009\nGROSS WEIGHT / CHARGEABLE WEIGHT: 113 / 120"), mode="AIR")
+    assert result.status == ExtractionStatus.NEEDS_REVIEW
+    assert result.arrival_notice.gross_weight is None and result.arrival_notice.chargeable_weight is None
+    assert any(issue.code == "AMBIGUOUS_ARRIVAL_VALUE" for issue in result.issues)
+
+
+def test_weight_unit_cannot_be_borrowed_from_an_unrelated_worksheet(tmp_path):
+    book = Workbook()
+    book.active.title = "Packing"
+    book.active.append(["TOTAL GROSS WEIGHT", "113"])
+    book.create_sheet("Other shipment").append(["WEIGHT UNIT", "KG"])
+    path = tmp_path / "unrelated-unit.xlsx"
+    book.save(path)
+    parsed = XlsxParser().parse("PL", path)
+    gross = CanonicalField[Decimal](origin=ValueOrigin.EXTRACTED, normalized_value=Decimal("113"),
+        raw_value="113", source_document_id="PL", sheet="Packing", cell="B1")
+    assert read_weight_unit(parsed, gross) is None
 
 
 def test_native_an_with_awb_reference_keeps_an_identity_and_distinct_weight_kinds():

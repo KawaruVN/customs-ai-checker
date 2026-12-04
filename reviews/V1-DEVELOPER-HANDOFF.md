@@ -4,6 +4,40 @@ Date: 2026-12-04. Review status: **PENDING**.
 Base: `df9cf1b7aa17ea74d573e23829b25594fc183829` (verified against `origin/main`).
 Branch: `codex/v1-completion`.
 
+## Response to independent review
+
+Independent QA returned REQUEST CHANGES on `82964c2`. The developer reproduced
+both blocking HTTP cases before changing the code. The results below describe
+the follow-up patch, which awaits independent re-review.
+
+- Packing List counts, package kind and gross weight now compare with AN at an
+  established scope. The gross-weight unit must come from a separate explicit
+  label on the same page or sheet. Missing units or split scopes block. In the
+  native regression, Packing List 7 pieces / 999 kg versus AN and AWB 2 / 113
+  returns lane A ERROR with original PDF/XLSX grounding. Net exceeding gross on
+  the same document also blocks.
+- A source edit requires a configured reviewer credential. A claimed extraction
+  page, cell, method or confidence on a manual change is refused. A valid
+  credential can record a proposal, with the authenticated actor in history.
+  The checker still uses the stored originals and blocks readiness until the
+  proposal is resolved. The 108/113 kg case retains AN 113 kg on page 1 and the
+  discrepancy after the proposed manual change to 108 kg.
+- Explicit master/house labels require a scope mapping and cannot be relabeled
+  as direct by the client. Combined AN weight labels now emit a review issue
+  instead of silently disappearing.
+
+Final patch verification on Windows, Python 3.13.14 and pytest 9.1.1:
+
+| Check | Collected | Passed | Failed | Skipped | Warnings | Runtime |
+|---|---:|---:|---:|---:|---:|---:|
+| Eight focused test files | 392 | 392 | 0 | 0 | 2 | 17.85s |
+| Full pytest through `scripts/harness_pytest.py` | 1814 | 1814 | 0 | 0 | 2 | 67.63s |
+
+The reviewer’s original H1 and H3 probes also passed. H2 now has a native-file
+regression that expects rejection of fabricated provenance and verifies both
+unauthenticated and authenticated correction attempts. Git whitespace and
+`node --check` passed. The earlier results below apply to the original review commit.
+
 | Task | Implementation submitted for review | Main evidence and open coverage |
 |---|---|---|
 | TASK-008A–E | 24 transport header paths and 2 reference-list paths, strict configuration, B/L/AWB extraction, kind gate and envelope v3 | Transport unit and storage/native-file tests. `GAP-CLASSIFIER-008` is addressed at the service gate. The general classifier enum and behavior are unchanged. |

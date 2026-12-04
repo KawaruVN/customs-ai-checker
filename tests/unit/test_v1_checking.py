@@ -25,7 +25,7 @@ def manual(value):
 
 def meta(doc):
     return DocumentMeta(document_id=doc, extraction_id="EX-" + doc, source_hash="a" * 64,
-                        shipment_scope="LOT-1", hierarchy="HOUSE", active_confirmed=True,
+                        shipment_scope="LOT-1", hierarchy="DIRECT", active_confirmed=True,
                         active_evidence="Confirmed source revision by local operator")
 
 
@@ -41,7 +41,8 @@ def case(mode="AIR"):
                           item_number=iv("1"), item_code=iv("000P"), description=iv("Pump"),
                           origin=iv("VN"), quantity=iv(Decimal("2")), unit=iv("PCS"),
                           unit_price=iv(Decimal("5.00")), amount=iv(Decimal("10.00")))])
-    packing = PackingList(invoice_references=[pl("000INV")], items=[PackingItem(
+    packing = PackingList(invoice_references=[pl("000INV")], package_count=pl(Decimal("2")),
+        package_type=pl("PCS"), gross_weight=pl(Decimal("113")), items=[PackingItem(
         item_code=pl("000P"), description=pl("Pump"), quantity=pl(Decimal("2")), unit=pl("PCS"))])
     transport = TransportDocument(document_number=bl("000BILL"), consignee=Party(tax_id=bl("000123")),
                                   shipper=Party(tax_id=bl("000456")),
@@ -76,7 +77,7 @@ def case(mode="AIR"):
         draft.vessel = manual("Synthetic Vessel"); draft.voyage = manual("0001E")
         draft.containers = [manual("ABCU0000010")]; draft.loading_place_code = manual("EXACT-A")
     return DossierInput(mode=mode, scope="LOT-1", invoices=[InvoiceEvidence(meta=meta("INV"), invoice=invoice)],
-                        packing_lists=[PackingEvidence(meta=meta("PL"), packing_list=packing)],
+                        packing_lists=[PackingEvidence(meta=meta("PL"), packing_list=packing, weight_unit=pl("KG"))],
                         transports=[TransportEvidence(meta=meta("BILL"), transport_document=transport, weight_unit=bl("KG"))],
                         arrival_notices=[arrival], declaration=draft,
                         location_catalog={"AN PLACE A": "EXACT-A", "BILL PLACE B": "EXACT-B"}, location_catalog_version="synthetic-exact-field:1",
@@ -332,9 +333,32 @@ def test_zero_quantities_and_zero_weight_remain_valid_physical_numbers():
     dossier = case()
     for record, field in [(dossier.arrival_notices[0], "actual_pieces"), (dossier.arrival_notices[0], "gross_weight"),
                           (dossier.transports[0].transport_document, "package_count"), (dossier.transports[0].transport_document, "gross_weight"),
+                          (dossier.packing_lists[0].packing_list, "package_count"), (dossier.packing_lists[0].packing_list, "gross_weight"),
                           (dossier.declaration, "actual_pieces"), (dossier.declaration, "gross_weight")]:
         getattr(record, field).normalized_value = Decimal("0.00")
     assert run_checks(dossier).readiness == "READY"
+
+
+@pytest.mark.parametrize("mode, weight_id", [("AIR", "DF-04"), ("SEA", "DF-06")])
+def test_packing_gross_needs_units_and_converts_exactly(mode, weight_id):
+    dossier = case(mode)
+    packing = dossier.packing_lists[0]
+    packing.weight_unit = source("G", "PL")
+    packing.packing_list.gross_weight = source(Decimal("113000"), "PL")
+    assert run_checks(dossier).readiness == "READY"
+    packing.weight_unit = None
+    report = run_checks(dossier)
+    assert report.readiness == "BLOCK"
+    assert next(f for f in report.checks if f.finding_key == f"{weight_id}:packing-totals").status == "NOT_CHECKED"
+
+
+@pytest.mark.parametrize("mode", ["AIR", "SEA"])
+def test_net_weight_above_original_gross_blocks(mode):
+    dossier = case(mode)
+    dossier.arrival_notices[0].net_weight = source(Decimal("5000"), "AN")
+    report = run_checks(dossier)
+    assert report.readiness == "BLOCK"
+    assert next(f for f in report.checks if f.finding_key == "net-gross:AN").status == "ERROR"
 
 
 def test_offsetting_totals_in_two_invoices_cannot_cancel_document_errors():

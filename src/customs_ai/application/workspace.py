@@ -13,6 +13,9 @@ from customs_ai.domain.enums import ValueOrigin
 from customs_ai.domain.schema import CanonicalField
 from customs_ai.extraction.arrival import extract_arrival_notice
 from customs_ai.extraction.transport_safety import exact_transport_kind
+from customs_ai.extraction.workflow_evidence import explicit_bill_hierarchy, read_weight_unit
+from customs_ai.normalization.core import normalize_unit
+from customs_ai.parsers.errors import ParserError
 from customs_ai.repositories.document_extractions import DocumentExtractionRepository
 from customs_ai.repositories.source_documents import SourceDocumentRepository
 from customs_ai.repositories.workflow import WorkflowConflict, WorkflowRepository
@@ -49,6 +52,7 @@ def source_fingerprint(shipment_id):
     policy_modules = (
         "api/routes/workspace.py", "application/workspace.py", "extraction/transport_safety.py",
         "checks/engine.py", "rules/engine.py", "normalization/core.py", "matching/core.py", "domain/dossier.py",
+        "extraction/workflow_evidence.py", "extraction/arrival.py",
     )
     policy_code = [(name, sha256((package / name).read_bytes()).hexdigest()) for name in policy_modules]
     policy = {"version": POLICY_VERSION, "checker_version": current_checker.POLICY_VERSION, "code": policy_code,
@@ -77,10 +81,12 @@ def _field_map(value, prefix=""):
     return result
 
 
-def verify_dossier_sources(shipment_id, dossier):
+def verify_dossier_sources(shipment_id, dossier, *, project_originals=False):
+    """Compare a draft against stored evidence. Check execution sees original facts only."""
     if dossier.scope != shipment_id:
         raise WorkflowConflict("Dossier checking scope differs from the current shipment.")
     source_repo = SourceDocumentRepository()
+    parser = DocumentParsingService(source_repo)
     extraction_repo = DocumentExtractionRepository()
     workflow = WorkflowRepository()
     if dossier.mode != workflow.get(shipment_id)["mode"]:
@@ -93,6 +99,7 @@ def verify_dossier_sources(shipment_id, dossier):
         raise ValueError("Dossier evidence or exclusions contain a foreign or unknown document.")
     if supplied | excluded != uploaded or supplied & excluded:
         raise WorkflowConflict("Every uploaded document must be reviewed in the dossier or explicitly excluded with a recorded reason.")
+    corrections = []
     for item in records:
         source = source_repo.get_by_document_id(item.meta.document_id)
         if source is None or source.shipment_id != shipment_id:
@@ -119,14 +126,29 @@ def verify_dossier_sources(shipment_id, dossier):
             if attribute == "transport_document":
                 # The v3 discriminator covers both kinds. A later metadata change
                 # must not relabel a historical B/L extraction as AWB or vice versa.
-                parsed = DocumentParsingService(source_repo).parse_document_readonly(source.document_id)
+                parsed = _read_current_source(parser, source.document_id)
                 kind = exact_transport_kind(parsed)
                 if kind is None or kind.value != expected_kind:
                     raise WorkflowConflict("Original transport content does not establish the required document kind.")
+                if explicit_bill_hierarchy(parsed):
+                    raise WorkflowConflict("Explicit master or house transport scope requires a supported lot mapping.")
             supplied = getattr(item, attribute)
             original = getattr(active.result, attribute)
-            if hasattr(item, "weight_unit") and item.weight_unit is not None and item.weight_unit.origin == ValueOrigin.EXTRACTED:
-                raise ValueError("Transport unit requires an attributed MANUAL observation; the existing canonical extraction has no unit field.")
+            if isinstance(item, (PackingEvidence, TransportEvidence)):
+                if attribute == "packing_list":
+                    parsed = _read_current_source(parser, source.document_id)
+                observed_unit = read_weight_unit(parsed, original.gross_weight)
+                if item.weight_unit is not None:
+                    unit = item.weight_unit
+                    if unit != observed_unit and not (
+                        observed_unit and unit.origin == ValueOrigin.MANUAL
+                        and unit.source_document_id == source.document_id
+                        and not _has_physical_claim(unit.model_dump())
+                        and normalize_unit(unit.normalized_value) == observed_unit.normalized_value
+                        and (unit.raw_value is None or normalize_unit(unit.raw_value) == observed_unit.normalized_value)
+                    ):
+                        raise ValueError("Weight unit must match an unambiguous label on the original source.")
+                item.weight_unit = observed_unit
         else:
             original_data = workflow.get_evidence(source.document_id)
             if not original_data or item.mode != dossier.mode:
@@ -134,11 +156,41 @@ def verify_dossier_sources(shipment_id, dossier):
             original = ArrivalNotice.model_validate(original_data)
             if item.mode != original.mode or item.meta.extraction_id != original.meta.extraction_id:
                 raise WorkflowConflict("Arrival extraction changed; reload current evidence.")
+            if explicit_bill_hierarchy(_read_current_source(parser, source.document_id)):
+                raise WorkflowConflict("Explicit master or house Arrival Notice scope requires a supported lot mapping.")
             supplied = item
         actual = _field_map(original)
-        for path, value in _field_map(supplied).items():
-            if value["origin"] == ValueOrigin.EXTRACTED.value and actual.get(path) != value:
-                raise ValueError("EXTRACTED values must match stored field-role and source evidence; corrections use MANUAL origin.")
+        proposed = _field_map(supplied)
+        for path in sorted(actual.keys() | proposed.keys()):
+            before, after = actual.get(path), proposed.get(path)
+            if before == after:
+                continue
+            if after is not None and (after["origin"] != ValueOrigin.MANUAL.value or _has_physical_claim(after)):
+                raise ValueError("A source correction must use MANUAL origin without claimed extraction coordinates or confidence.")
+            corrections.append({"document_id": item.meta.document_id, "extraction_id": item.meta.extraction_id,
+                                "source_hash": item.meta.source_hash, "field_path": path.lstrip("."),
+                                "original": before, "proposed": after})
+        if project_originals:
+            if attribute:
+                setattr(item, attribute, original)
+            else:
+                for name, value in original:
+                    if name not in {"meta", "mode"}:
+                        setattr(item, name, value)
+    return corrections
+
+
+def _has_physical_claim(field):
+    return any(field[name] is not None for name in (
+        "page", "sheet", "cell", "bounding_box", "extraction_method", "confidence",
+    ))
+
+
+def _read_current_source(parser, document_id):
+    try:
+        return parser.parse_document_readonly(document_id)
+    except ParserError:
+        raise WorkflowConflict("Original source could not be verified; review and reprocess it.") from None
 
 
 def draft_candidate(shipment_id):
@@ -146,6 +198,7 @@ def draft_candidate(shipment_id):
     shipment = repo.get(shipment_id)
     result = DossierInput(mode=shipment["mode"], scope=shipment_id)
     extractions = DocumentExtractionRepository()
+    parser = DocumentParsingService(SourceDocumentRepository())
     for row in repo.documents(shipment_id):
         active = extractions.get_active(row["document_id"])
         meta = DocumentMeta(document_id=row["document_id"], source_hash=row["file_hash"],
@@ -155,10 +208,21 @@ def draft_candidate(shipment_id):
             payload = active.result
             if hasattr(payload, "invoice"):
                 result.invoices.append(InvoiceEvidence(meta=meta, invoice=payload.invoice))
-            elif hasattr(payload, "packing_list"):
-                result.packing_lists.append(PackingEvidence(meta=meta, packing_list=payload.packing_list))
-            elif hasattr(payload, "transport_document"):
-                result.transports.append(TransportEvidence(meta=meta, transport_document=payload.transport_document))
+            elif hasattr(payload, "packing_list") or hasattr(payload, "transport_document"):
+                is_packing = hasattr(payload, "packing_list")
+                document = payload.packing_list if is_packing else payload.transport_document
+                unit = None
+                try:
+                    parsed = parser.parse_document_readonly(row["document_id"])
+                    unit = read_weight_unit(parsed, document.gross_weight)
+                    if not is_packing and (hierarchy := explicit_bill_hierarchy(parsed)):
+                        meta.hierarchy, meta.requires_review = hierarchy, True
+                except (ParserError, ValueError):
+                    meta.requires_review = True
+                if is_packing:
+                    result.packing_lists.append(PackingEvidence(meta=meta, packing_list=payload.packing_list, weight_unit=unit))
+                else:
+                    result.transports.append(TransportEvidence(meta=meta, transport_document=payload.transport_document, weight_unit=unit))
         arrival = repo.get_evidence(row["document_id"])
         if arrival:
             result.arrival_notices.append(ArrivalNotice.model_validate(arrival))
