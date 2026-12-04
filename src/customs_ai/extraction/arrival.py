@@ -38,6 +38,7 @@ ALIASES = {
     "eta": ("ETA", "ESTIMATED ARRIVAL DATE", "NGÀY ĐẾN DỰ KIẾN", "预计到港日期", "預計到港日期"),
     "actual_arrival": ("ACTUAL ARRIVAL DATE", "NGÀY ĐẾN THỰC TẾ", "实际到港日期", "實際到港日期"),
     "containers": ("CONTAINER NO", "CONTAINER NO.", "SỐ CONTAINER", "集装箱号", "集裝箱號"),
+    "seals": ("SEAL NO", "SEAL NO.", "SEAL NUMBER", "SỐ SEAL", "SỐ NIÊM PHONG", "封条号", "封條號"),
     "notify_party.name": ("NOTIFY PARTY", "AN NOTIFY PARTY", "BÊN ĐƯỢC THÔNG BÁO", "通知方"),
     "notify_party.address": ("NOTIFY PARTY ADDRESS", "ĐỊA CHỈ BÊN ĐƯỢC THÔNG BÁO", "通知方地址"),
     "notify_party.tax_id": ("NOTIFY PARTY TAX ID", "MÃ SỐ THUẾ BÊN ĐƯỢC THÔNG BÁO", "通知方税号", "通知方稅號"),
@@ -46,6 +47,7 @@ _TITLES = frozenset({"ARRIVAL NOTICE", "THÔNG BÁO HÀNG ĐẾN", "GIẤY BÁO 
 _OTHER_TITLES = frozenset({"COMMERCIAL INVOICE", "PACKING LIST", "AIR WAYBILL", "BILL OF LADING", "SEA WAYBILL", "CARGO MANIFEST"})
 _NUMERIC = frozenset({"actual_pieces", "gross_weight", "net_weight", "chargeable_weight"})
 _DATES = frozenset({"eta", "actual_arrival"})
+_REFERENCE_LISTS = frozenset({"containers", "seals"})
 _WEIGHT_LABEL = r"(?:GROSS|NET|CHARGEABLE)\s+WEIGHT"
 _COMBINED_WEIGHTS = re.compile(rf"^(?:ACTUAL\s+)?{_WEIGHT_LABEL}\s*[/&|]\s*{_WEIGHT_LABEL}(?:\s|[:：]|$)")
 
@@ -90,8 +92,8 @@ class DeterministicArrivalExtractor(DeterministicPackingHeaderExtractor):
             code = "UNRESOLVED_ARRIVAL_PARTY_REFERENCE"
         elif "\n" in raw or self._match(raw.lstrip())[0] is not None:
             code = "AMBIGUOUS_ARRIVAL_VALUE"
-        elif path == "containers" and re.search(r"[\s,;|]", raw.strip()):
-            code = "AMBIGUOUS_CONTAINER_LIST"
+        elif path in _REFERENCE_LISTS and re.search(r"[\s,;|]", raw.strip()):
+            code = "AMBIGUOUS_CONTAINER_LIST" if path == "containers" else "AMBIGUOUS_SEAL_LIST"
         else:
             parsed = raw.strip()
         if code:
@@ -159,7 +161,7 @@ class DeterministicArrivalExtractor(DeterministicPackingHeaderExtractor):
         for path, group in grouped.items():
             if any(o.blocked for o in group):
                 continue
-            if path != "containers" and len({o.value for o in group}) > 1:
+            if path not in _REFERENCE_LISTS and len({o.value for o in group}) > 1:
                 issues.append(_issue("CONFLICTING_ARRIVAL_VALUES", path))
                 continue
             accepted = []
@@ -171,7 +173,7 @@ class DeterministicArrivalExtractor(DeterministicPackingHeaderExtractor):
                 data = observation.candidate.model_dump(exclude={"field_path", "typed_value"})
                 accepted.append(CanonicalField(origin=ValueOrigin.EXTRACTED, normalized_value=observation.value, **data))
             if accepted:
-                values[path] = accepted if path == "containers" else accepted[0]
+                values[path] = accepted if path in _REFERENCE_LISTS else accepted[0]
         if not values and not issues:
             issues.append(_issue("NO_ARRIVAL_FIELDS"))
         party = {path.split(".", 1)[1]: values.pop(path) for path in list(values) if path.startswith("notify_party.")}

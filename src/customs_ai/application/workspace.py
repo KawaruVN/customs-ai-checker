@@ -8,10 +8,11 @@ from pathlib import Path
 from customs_ai.application.composition import build_classification_service, build_invoice_extraction_service, build_packing_extraction_service
 from customs_ai.application.parsing import DocumentParsingService
 from customs_ai.application.paths import resolve_source_path
-from customs_ai.domain.dossier import ArrivalNotice, DossierInput, DocumentMeta, InvoiceEvidence, PackingEvidence, TransportEvidence, canonical_fields
+from customs_ai.domain.dossier import ArrivalNotice, DossierInput, DocumentMeta, InvoiceEvidence, PackingEvidence, SupportingEvidence, TransportEvidence
 from customs_ai.domain.enums import ValueOrigin
 from customs_ai.domain.schema import CanonicalField
 from customs_ai.extraction.arrival import extract_arrival_notice
+from customs_ai.extraction.supporting import read_supporting_evidence
 from customs_ai.extraction.transport_safety import exact_transport_kind
 from customs_ai.extraction.workflow_evidence import explicit_bill_hierarchy, read_weight_unit
 from customs_ai.normalization.core import normalize_unit
@@ -52,7 +53,7 @@ def source_fingerprint(shipment_id):
     policy_modules = (
         "api/routes/workspace.py", "application/workspace.py", "extraction/transport_safety.py",
         "checks/engine.py", "rules/engine.py", "normalization/core.py", "matching/core.py", "domain/dossier.py",
-        "extraction/workflow_evidence.py", "extraction/arrival.py",
+        "extraction/workflow_evidence.py", "extraction/arrival.py", "extraction/supporting.py",
     )
     policy_code = [(name, sha256((package / name).read_bytes()).hexdigest()) for name in policy_modules]
     policy = {"version": POLICY_VERSION, "checker_version": current_checker.POLICY_VERSION, "code": policy_code,
@@ -106,13 +107,15 @@ def verify_dossier_sources(shipment_id, dossier, *, project_originals=False):
             raise ValueError("Dossier evidence must belong to an uploaded document in this shipment.")
         if item.meta.source_hash != _file_hash(source):
             raise WorkflowConflict("Evidence fingerprint differs from uploaded source.")
-        if hasattr(item, "kind"):
-            # Presence/manual reference entry is distinct from verified legal validity.
-            # Unsupported document kinds remain review-required, even if a client clears it.
-            if source.detected_document_type != item.kind:
-                item.meta.requires_review = True
-            if any(field.origin == ValueOrigin.EXTRACTED for field in canonical_fields(item)):
-                raise ValueError("Supporting references use attributed MANUAL observations; no supporting extractor is claimed.")
+        if isinstance(item, SupportingEvidence):
+            if source.detected_document_type not in {"CERTIFICATE_OF_ORIGIN", "OTHER", "UNKNOWN"}:
+                raise ValueError("Conditional evidence cannot override the current source role.")
+            parsed = _read_current_source(parser, source.document_id)
+            grounded = read_supporting_evidence(parsed, source_hash=source.file_hash, shipment_id=shipment_id)
+            if (grounded is None or item.kind != grounded.kind or item.meta.extraction_id != grounded.meta.extraction_id
+                    or item.references != grounded.references):
+                raise ValueError("Conditional document kind and reference must match physical source evidence.")
+            item.meta.requires_review = item.meta.requires_review or grounded.meta.requires_review
             continue
         active = extraction_repo.get_active(source.document_id)
         attribute = next((key for key in ("invoice", "packing_list", "transport_document") if hasattr(item, key)), None)
@@ -226,6 +229,14 @@ def draft_candidate(shipment_id):
         arrival = repo.get_evidence(row["document_id"])
         if arrival:
             result.arrival_notices.append(ArrivalNotice.model_validate(arrival))
+        elif not active and row["detected_document_type"] in {"CERTIFICATE_OF_ORIGIN", "OTHER", "UNKNOWN"}:
+            try:
+                parsed = parser.parse_document_readonly(row["document_id"])
+                supporting = read_supporting_evidence(parsed, source_hash=row["file_hash"], shipment_id=shipment_id)
+                if supporting:
+                    result.supporting_documents.append(supporting)
+            except (ParserError, ValueError):
+                continue
     return DossierInput.model_validate(result)
 
 
@@ -253,6 +264,13 @@ def process_documents(shipment_id):
                 continue
             classification = build_classification_service(sources).classify_document(doc_id)
             kind = classification.document_type.value
+            if kind in {"CERTIFICATE_OF_ORIGIN", "OTHER", "UNKNOWN"}:
+                supporting = read_supporting_evidence(parsed, source_hash=fingerprint, shipment_id=shipment_id)
+                if supporting:
+                    _file_hash(source)
+                    outcomes.append({"document_id": doc_id, "kind": supporting.kind,
+                                     "status": "NEEDS_REVIEW" if supporting.meta.requires_review else "EXTRACTED"})
+                    continue
             existing = DocumentExtractionRepository().get_active(doc_id)
             expected = {"expected_active_extraction_id": existing.extraction_id} if existing else {}
             if kind == "COMMERCIAL_INVOICE":

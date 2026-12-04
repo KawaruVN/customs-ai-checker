@@ -4,6 +4,32 @@ Date: 2026-12-04. Review status: **PENDING**.
 Base: `df9cf1b7aa17ea74d573e23829b25594fc183829` (verified against `origin/main`).
 Branch: `codex/v1-completion`.
 
+## Local acceptance candidate
+
+After the QA fix at `2fcf5c2`, the V1 branch adds native-file SEA acceptance
+coverage alongside AIR, net-weight reconciliation, exact declared item code
+and model comparisons, independent seal checks, and conditional document
+reference evidence. The UI allows explicit revision exclusion and re-selection,
+groups report findings and links them to file locations. Excel and JSON exports
+preserve historical readiness and mark stale results. Excel writes document text
+as text cells, even when it starts with a formula character. Configured
+operator credentials can protect draft writes without changing canonical or
+legacy extraction formats.
+
+- Regressions include SEA wrong place → BLOCK → correct place → READY,
+  current and stale Excel reports with physical evidence, C/O and permit
+  reference mismatch/absence, protected draft writes and false secondary
+  declaration identifiers.
+- Browser smoke test: created a local synthetic dossier, saved an item model
+  with leading zeros, saw grouped blocking findings and downloaded Excel.
+- Final full run: `scripts/verify.ps1` on Windows, Python 3.13.14, pytest 9.1.1.
+  **1825 collected and passed, 0 failed, 0 skipped, 2 existing warnings in
+  75.76s.** Git whitespace and embedded JavaScript syntax checks passed.
+- Independent re-review and authorized real-document acceptance remain pending.
+  The local workflow abstains on unsupported PDF line tables and unresolved
+  master/house or split scopes. Official catalogs and legal validation are
+  supplied or made by the responsible operator.
+
 ## Response to independent review
 
 Independent QA returned REQUEST CHANGES on `82964c2`. The developer reproduced

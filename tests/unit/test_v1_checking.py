@@ -5,7 +5,7 @@ import pytest
 
 from customs_ai.checks.engine import dossier_fingerprint, run_checks, source_snapshot_hash
 from customs_ai.domain.dossier import (
-    AcceptedException, ArrivalNotice, DeclarationDraft, DocumentMeta, DossierInput, canonical_fields,
+    AcceptedException, ArrivalNotice, DeclarationDraft, DeclaredItemIdentifiers, DocumentMeta, DossierInput, canonical_fields,
     InvoiceEvidence, PackingEvidence, TransportEvidence,
 )
 from customs_ai.domain.enums import ValueOrigin
@@ -359,6 +359,54 @@ def test_net_weight_above_original_gross_blocks(mode):
     report = run_checks(dossier)
     assert report.readiness == "BLOCK"
     assert next(f for f in report.checks if f.finding_key == "net-gross:AN").status == "ERROR"
+
+
+def test_net_weight_reconciliation_uses_net_fields_and_each_documents_explicit_unit():
+    dossier = case()
+    dossier.arrival_notices[0].net_weight = source(Decimal("100"), "AN")
+    packing = dossier.packing_lists[0]
+    packing.weight_unit = source("G", "PL")
+    packing.packing_list.gross_weight = source(Decimal("113000"), "PL")
+    packing.packing_list.net_weight = source(Decimal("100000"), "PL")
+    assert run_checks(dossier).readiness == "READY"
+    packing.packing_list.net_weight = source(Decimal("99999"), "PL")
+    report = run_checks(dossier)
+    assert report.readiness == "BLOCK"
+    finding = next(f for f in report.checks if f.field_id == "WEIGHT-NET-RECONCILIATION")
+    assert finding.status == "ERROR"
+    assert {s.raw_value for s in finding.source_values if s.field_path == "net_weight"} == {"100", "99999"}
+
+
+def test_supplied_model_identity_keeps_leading_zeros_and_checks_the_exact_invoice_line():
+    dossier = case()
+    dossier.invoices[0].invoice.items[0].model = source("0007", "INV")
+    identifiers = DeclaredItemIdentifiers(item_code=manual("000P"), model=manual("0007"))
+    dossier.declaration.item_identifiers = {"1": identifiers}
+    assert run_checks(dossier).readiness == "READY"
+    identifiers.model = manual("7")
+    report = run_checks(dossier)
+    assert report.readiness == "BLOCK"
+    finding = next(f for f in report.checks if f.finding_key == "declared-item:0:model")
+    assert finding.status == "ERROR" and finding.required_value == "0007"
+    assert finding.source_values[0].field_path == "items[0].model"
+
+
+@pytest.mark.parametrize("field, key", [
+    ("transport reference", "declared-bill-references"),
+    ("SEA loading-place name", "declared-loading-place-name"),
+    ("invoice date reference", "unexpected-invoice-date-reference"),
+])
+def test_conflicting_secondary_declaration_fields_cannot_be_ignored(field, key):
+    dossier = case("SEA")
+    if field == "transport reference":
+        dossier.declaration.canonical.transport_references = [manual("WRONG-BILL")]
+    elif field == "SEA loading-place name":
+        dossier.declaration.loading_place_name = manual("BILL PLACE B")
+    else:
+        dossier.declaration.invoice_dates["UNRELATED-INV"] = manual(date(2026, 1, 2))
+    report = run_checks(dossier)
+    assert report.readiness == "BLOCK"
+    assert next(f for f in report.checks if f.finding_key == key).status == "ERROR"
 
 
 def test_offsetting_totals_in_two_invoices_cannot_cancel_document_errors():

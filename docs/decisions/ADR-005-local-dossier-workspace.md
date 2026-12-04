@@ -38,7 +38,17 @@ the original file on the same sheet or page as gross weight. The canonical model
 and extraction envelopes retain their existing shapes. Explicit master/house
 labels require a scope mapping beyond this workspace and prevent readiness.
 
+The workspace can reconcile net weight when both AN and Packing List supply
+comparable evidence, and compare seal references as independent lists.
+Optional declared item codes/model identifiers are keyed by the exact
+declaration-line reference in the dossier contract. Conditional document
+identity requires a supported title and physical reference on the original
+file, followed by an explicit applicability and scope decision. These
+observations do not establish the legal validity of a document.
+
 The loopback workspace assumes trusted local operators and local file access.
+Optional configured operator credentials protect draft writes and exception
+requests. The verified actor is recorded in the draft history.
 Exception acceptance additionally requires a configured reviewer credential.
 The acceptance receipt binds the reviewer, exact exception facts and policy to
 the current input hash. A report preserves the underlying discrepancy even

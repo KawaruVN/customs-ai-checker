@@ -81,6 +81,42 @@ def test_invalid_mode_and_empty_title_are_rejected(client):
     assert client.post("/v1/shipments", json={"title": "", "mode": "AIR"}).status_code == 422
 
 
+def test_excluded_source_can_be_reopened_for_review_without_changing_saved_draft(client):
+    shipment = create(client)
+    document_id, _ = upload(client, shipment)
+    path = f"/v1/shipments/{shipment}"
+    processed = client.post(path + "/process").json()["candidate"]
+    processed["arrival_notices"] = []
+    processed["excluded_documents"][document_id] = "Revision held aside for source review"
+    saved = save(client, shipment, processed)
+    assert saved.status_code == 200
+    fresh = client.get(path + "/draft/candidate").json()["arrival_notices"]
+    assert len(fresh) == 1 and fresh[0]["meta"]["document_id"] == document_id
+    assert fresh[0]["meta"]["active_confirmed"] is False
+    current = client.get(path + "/draft").json()
+    assert current["version"] == 1 and document_id in current["dossier"]["excluded_documents"]
+
+
+def test_optional_operator_authentication_binds_saved_draft_identity(client, monkeypatch):
+    from json import dumps
+
+    token = "synthetic-test-operator-credential-" + "7" * 32
+    monkeypatch.setenv("CHECKER_OPERATOR_TOKENS", dumps({"Authenticated operator": token}))
+    shipment = create(client)
+    draft = candidate(client, shipment)
+    draft["declaration"] = DeclarationDraft(actor="forged-declaration-name").model_dump(mode="json")
+    url = f"/v1/shipments/{shipment}/draft"
+    body = {"expected_version": 0, "actor": "forged-local-name", "dossier": draft}
+    assert client.put(url, json=body).status_code == 403
+    response = client.put(url, json=body, headers={"Authorization": "Bearer " + token})
+    assert response.status_code == 200
+    stored = response.json()
+    assert stored["actor"] == stored["dossier"]["declaration"]["actor"] == "Authenticated operator"
+    assert token not in response.text
+    monkeypatch.setenv("CHECKER_OPERATOR_TOKENS", "malformed")
+    assert client.put(url, json={**body, "expected_version": 1}).status_code == 403
+
+
 def test_real_an_upload_with_awb_reference_is_stored_as_an_not_transport(client):
     shipment = create(client)
     doc_id, original = upload(client, shipment, filename="misleading-awb.pdf")

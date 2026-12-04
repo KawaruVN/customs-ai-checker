@@ -9,7 +9,7 @@ from typing import Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Header
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from customs_ai.application.workspace import draft_candidate, process_documents, source_fingerprint, verify_dossier_sources
@@ -47,9 +47,9 @@ class ExceptionRequest(BaseModel):
     evidence: str = Field(min_length=1, max_length=2000)
 
 
-def _reviewer_tokens():
+def _tokens(environment_key):
     try:
-        value = json.loads(os.environ.get("CHECKER_REVIEWER_TOKENS", "{}"))
+        value = json.loads(os.environ.get(environment_key, "{}"))
     except ValueError:
         return {}
     if type(value) is not dict:
@@ -58,13 +58,29 @@ def _reviewer_tokens():
             and type(token) is str and len(token) >= 32}
 
 
-def _authenticated_reviewer(authorization):
+def _reviewer_tokens():
+    return _tokens("CHECKER_REVIEWER_TOKENS")
+
+
+def _authenticated_actor(authorization, tokens):
     token = authorization[7:] if authorization and authorization.startswith("Bearer ") else ""
-    actor = next((name for name, expected in _reviewer_tokens().items()
-                  if token and hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8"))), None)
-    if actor is None:
-        raise HTTPException(403, "A configured reviewer credential is required.")
-    return actor
+    matching = [name for name, expected in tokens.items()
+                if token and hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8"))]
+    if len(matching) != 1:
+        raise HTTPException(403, "A uniquely configured credential is required.")
+    return matching[0]
+
+
+def _authenticated_reviewer(authorization):
+    return _authenticated_actor(authorization, _reviewer_tokens())
+
+
+def _draft_actor(authorization, supplied_actor):
+    # When configured, malformed or empty settings deny protected writes.
+    if "CHECKER_OPERATOR_TOKENS" not in os.environ:
+        return supplied_actor
+    tokens = _tokens("CHECKER_OPERATOR_TOKENS")
+    return _authenticated_actor(authorization, tokens)
 
 
 def _call(operation):
@@ -113,6 +129,10 @@ def get_documents(shipment_id: str):
 @router.get("/v1/shipments/{shipment_id}/documents/{document_id}/evidence")
 def document_evidence(shipment_id: str, document_id: str):
     def operation():
+        from customs_ai.application.parsing import DocumentParsingService
+        from customs_ai.application.workspace import _file_hash
+        from customs_ai.extraction.supporting import read_supporting_evidence
+        from customs_ai.parsers.errors import ParserError
         from customs_ai.repositories.document_extractions import DocumentExtractionRepository
         from customs_ai.repositories.source_documents import SourceDocumentRepository
         source = SourceDocumentRepository().get_by_document_id(document_id)
@@ -120,8 +140,16 @@ def document_evidence(shipment_id: str, document_id: str):
             raise LookupError()
         arrival = WorkflowRepository().get_evidence_result(document_id)
         active = DocumentExtractionRepository().get_active(document_id)
+        supporting = None
+        if arrival is None and active is None:
+            try:
+                parsed = DocumentParsingService(SourceDocumentRepository()).parse_document_readonly(document_id)
+                supporting = read_supporting_evidence(parsed, source_hash=_file_hash(source), shipment_id=shipment_id)
+            except ParserError:
+                pass
         return {"document_id": document_id, "arrival": arrival.model_dump(mode="json") if arrival else None,
-                "extraction": active.model_dump(mode="json") if active else None}
+                "extraction": active.model_dump(mode="json") if active else None,
+                "supporting": supporting.model_dump(mode="json") if supporting else None}
     return _call(operation)
 
 
@@ -138,15 +166,22 @@ def get_draft(shipment_id: str):
     return _call(operation)
 
 
+@router.get("/v1/shipments/{shipment_id}/draft/candidate")
+def get_source_candidate(shipment_id: str):
+    return _call(lambda: draft_candidate(shipment_id).model_dump(mode="json"))
+
+
 @router.put("/v1/shipments/{shipment_id}/draft")
 def save_draft(shipment_id: str, body: DraftSave, authorization: str | None = Header(default=None)):
     def operation():
         corrections = verify_dossier_sources(shipment_id, body.dossier)
-        actor = _authenticated_reviewer(authorization) if corrections else body.actor
+        actor = _authenticated_reviewer(authorization) if corrections else _draft_actor(authorization, body.actor)
+        if body.dossier.declaration is not None and (corrections or "CHECKER_OPERATOR_TOKENS" in os.environ):
+            body.dossier.declaration.actor = actor
         if body.dossier.context_catalog_evidence:
-            body.dossier.context_catalog_reviewed_by = body.actor
+            body.dossier.context_catalog_reviewed_by = actor
         if body.dossier.location_catalog_evidence:
-            body.dossier.location_catalog_reviewed_by = body.actor
+            body.dossier.location_catalog_reviewed_by = actor
         for record in [*body.dossier.invoices, *body.dossier.packing_lists, *body.dossier.transports,
                        *body.dossier.arrival_notices, *body.dossier.supporting_documents]:
             if record.meta.active_confirmed:
@@ -187,10 +222,11 @@ def check(shipment_id: str):
 
 
 @router.post("/v1/shipments/{shipment_id}/exceptions/request")
-def request_exception(shipment_id: str, body: ExceptionRequest):
+def request_exception(shipment_id: str, body: ExceptionRequest, authorization: str | None = Header(default=None)):
     def operation():
         from customs_ai.checks.engine import source_snapshot_hash
 
+        actor = _draft_actor(authorization, body.actor.strip())
         repo = WorkflowRepository()
         draft = repo.get_draft(shipment_id)
         report = repo.report(shipment_id, body.report_id)
@@ -213,7 +249,7 @@ def request_exception(shipment_id: str, body: ExceptionRequest):
             policy_version=report["report"]["policy_version"], input_hash=source_snapshot_hash(dossier),
         )
         dossier.exceptions.append(exception)
-        return repo.save_draft(shipment_id, dossier, draft["version"], body.actor.strip())
+        return repo.save_draft(shipment_id, dossier, draft["version"], actor)
     return _call(operation)
 
 
@@ -269,3 +305,19 @@ def report(shipment_id: str, report_id: str | None = None):
 def export_report(shipment_id: str):
     data = report(shipment_id)
     return JSONResponse(data, headers={"Content-Disposition": 'attachment; filename="customs-check-report.json"'})
+
+
+@router.get("/v1/shipments/{shipment_id}/export.xlsx")
+def export_report_xlsx(shipment_id: str, report_id: str | None = None):
+    from customs_ai.application.report_export import build_report_xlsx
+
+    def operation():
+        saved = report(shipment_id, report_id)
+        filenames = {row["document_id"]: row["original_filename"]
+                     for row in WorkflowRepository().documents(shipment_id)}
+        return Response(build_report_xlsx(saved, filenames=filenames),
+                        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        headers={"Content-Disposition": 'attachment; filename="customs-check-report.xlsx"',
+                                 "Cache-Control": "no-store"})
+
+    return _call(operation)

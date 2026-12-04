@@ -150,7 +150,13 @@ class ArrivalNotice(SourceEvidence):
     eta: CanonicalField[date] | None = None
     actual_arrival: CanonicalField[date] | None = None
     containers: list[CanonicalField[str]] = Field(default_factory=list)
+    seals: list[CanonicalField[str]] = Field(default_factory=list)
     notify_party: Party | None = None
+
+
+class DeclaredItemIdentifiers(DossierModel):
+    item_code: CanonicalField[str] | None = None
+    model: CanonicalField[str] | None = None
 
 
 class DeclarationDraft(DossierModel):
@@ -171,7 +177,10 @@ class DeclarationDraft(DossierModel):
     eta: CanonicalField[date] | None = None
     actual_arrival: CanonicalField[date] | None = None
     containers: list[CanonicalField[str]] = Field(default_factory=list)
+    seals: list[CanonicalField[str]] = Field(default_factory=list)
     invoice_dates: dict[str, CanonicalField[date]] = Field(default_factory=dict)
+    origin_certificate_references: list[CanonicalField[str]] = Field(default_factory=list)
+    item_identifiers: dict[str, DeclaredItemIdentifiers] = Field(default_factory=dict)
     value_basis: Literal["INVOICE_TOTAL", "INVOICE_PLUS_ADJUSTMENTS", "UNKNOWN"] = "UNKNOWN"
 
     @field_validator("actor", "draft_id")
@@ -191,6 +200,17 @@ class DeclarationDraft(DossierModel):
                 )
             ):
                 raise ValueError("Structured declaration intake requires MANUAL origin without extraction provenance.")
+        references = {
+            item.line_reference.normalized_value.strip()
+            for item in self.canonical.items
+            if item.line_reference and item.line_reference.normalized_value
+        }
+        for reference, identifiers in self.item_identifiers.items():
+            if reference != reference.strip() or reference not in references:
+                raise ValueError("Declared item identifiers require a supplied, exact declaration line reference.")
+            fields = list(canonical_fields(identifiers))
+            if not fields or any(not field.normalized_value or not field.normalized_value.strip() for field in fields):
+                raise ValueError("Declared item identifiers must be nonblank.")
         return self
 
 

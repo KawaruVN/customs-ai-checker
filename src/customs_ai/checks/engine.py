@@ -262,6 +262,13 @@ def run_checks(dossier: DossierInput, *, authorized_acceptors: frozenset[str] = 
     add("DF-01", "A", "PASS" if identity_ok else "ERROR", "AN and Bill must identify the actual same lot and hierarchy; master/house mapping is never guessed.",
         key="bill-identity", rule="OP-GATE-01", sources=[_source(bill, bill.transport_document, "document_number") if bill else None, _source(an, an, "bill_number") if an else None])
     compare("DF-01", value(draft.bill_number) if draft else None, bill, bill.transport_document if bill else None, "document_number", normalizer=normalize_identifier)
+    if canonical and canonical.transport_references:
+        declared_bills = [normalize_identifier(value(field)) for field in canonical.transport_references]
+        expected_bill = normalize_identifier(value(bill.transport_document.document_number)) if bill and identity_ok else None
+        status = "NOT_CHECKED" if expected_bill is None or None in declared_bills else "PASS" if declared_bills == [expected_bill] else "ERROR"
+        add("DF-01", "B", status, "Explicit declaration transport references must agree with the verified bill for this lot.",
+            key="declared-bill-references", declared=declared_bills, expected=expected_bill,
+            sources=[_source(bill, bill.transport_document, "document_number") if bill else None])
     if not identity_ok:
         # Refuse source priority when mandatory AN identity is not established.
         an = None
@@ -282,6 +289,13 @@ def run_checks(dossier: DossierInput, *, authorized_acceptors: frozenset[str] = 
             calculation={"operator": "EXACT_FIELD_CATALOG_LOOKUP", "field_definition": dossier.location_field_definition,
                          "catalog_version": dossier.location_catalog_version, "catalog_evidence": dossier.location_catalog_evidence,
                          "reviewed_by": dossier.location_catalog_reviewed_by})
+        if draft and draft.loading_place_name is not None:
+            declared_place = normalize_identifier(value(draft.loading_place_name))
+            expected_place = normalize_identifier(place)
+            status = "NOT_CHECKED" if not grounded or not declared_place or not expected_place else "PASS" if declared_place == expected_place else "ERROR"
+            add("DF-02", "B", status, "If supplied, the declared loading-place name must match the required AN place.",
+                key="declared-loading-place-name", declared=declared_place, expected=expected_place,
+                required=an.meta.document_id if an else None, sources=[source])
         bill_place = value(bill.transport_document.port_of_loading) if bill else None
         add("DF-02", "A", "NOT_CHECKED" if place is None or bill_place is None else "PASS" if place == bill_place else "ERROR",
             "AN loading-place and B/L loading-location evidence differ or agree as recorded; a difference requires semantic reconciliation, never automatic port/storage-code equivalence.",
@@ -368,6 +382,24 @@ def run_checks(dossier: DossierInput, *, authorized_acceptors: frozenset[str] = 
             "Net weight must not exceed gross weight on the same document and verified unit basis.",
             key=f"net-gross:{record.meta.document_id}", sources=[
                 _source(record, document, "net_weight"), _source(record, document, "gross_weight"), _source(record, record, "weight_unit")])
+    an_net = value(an.net_weight) if an else None
+    packing_net = value(pack_doc.net_weight) if pack_doc else None
+    any_net = any(value(r.net_weight) is not None for r in notices) or any(
+        value(r.packing_list.net_weight) is not None for r in packing
+    )
+    if any_net:
+        left, right = weight_in_kg(an_net, an_unit), weight_in_kg(packing_net, pack_unit)
+        comparable = left is not None and right is not None
+        add("WEIGHT-NET-RECONCILIATION", "A",
+            "NOT_CHECKED" if not comparable else "PASS" if left == right else "ERROR",
+            "Compare declared-scope net weights only when both AN and Packing List provide comparable net evidence.",
+            critical=an_net is not None and packing_net is not None,
+            sources=[_source(an, an, "net_weight") if an else None,
+                     _source(an, an, "weight_unit") if an else None,
+                     _source(pack_record, pack_doc, "net_weight") if pack_record else None,
+                     _source(pack_record, pack_record, "weight_unit") if pack_record else None],
+            calculation={"operator": "WEIGHT_TO_KG", "factor_catalog": "weight-units:1", "rounding": "NONE",
+                         "arrival_notice": left, "packing_list": right})
 
     movement = ["vessel", "voyage"] if dossier.mode == "SEA" else ["flight"]
     for field in movement + ["eta"] + (["actual_arrival"] if dossier.require_actual_arrival else []):
@@ -394,10 +426,21 @@ def run_checks(dossier: DossierInput, *, authorized_acceptors: frozenset[str] = 
             "Declared containers must follow matching AN evidence.", declared=containers_draft, required=an.meta.document_id if an else None, expected=containers_an, sources=container_sources)
     else:
         add("DF-10", "B", "NOT_APPLICABLE", "AIR context has no container identifiers; no ocean container is invented.")
-    if bill_doc and bill_doc.seal_numbers:
-        add("DF-10-SEALS", "C", "NOT_CHECKED",
-            "Supplied seal identifiers are retained independently; AN/declaration seal reconciliation is not yet represented, so critical seal coverage cannot silently pass.",
-            sources=_list_sources(bill, bill_doc, "seal_numbers"))
+    bill_seals = sorted(str(value(x)) for x in bill_doc.seal_numbers) if bill_doc else []
+    an_seals = sorted(str(value(x)) for x in an.seals) if an else []
+    declared_seals = [normalize_identifier(value(x)) for x in draft.seals] if draft else []
+    if bill_seals or an_seals or declared_seals:
+        sources = [*(_list_sources(bill, bill_doc, "seal_numbers") if bill else []),
+                   *(_list_sources(an, an, "seals") if an else [])]
+        status = "NOT_CHECKED" if not bill_seals or not an_seals else "PASS" if bill_seals == an_seals else "ERROR"
+        add("DF-10-SEALS", "A", status,
+            "Compare seal references independently at the same scope. List order establishes no container-to-seal relationship.",
+            key="seal-reconciliation", sources=sources)
+        status = "NOT_CHECKED" if not an_seals or not declared_seals or None in declared_seals else "PASS" if sorted(declared_seals) == an_seals else "ERROR"
+        add("DF-10-SEALS", "B", status,
+            "Supplied seal references require matching Arrival Notice evidence.",
+            key="declared-seals", sources=sources, declared=declared_seals,
+            required=an.meta.document_id if an else None, expected=an_seals)
 
     inv_refs = [normalize_identifier(value(r.invoice.invoice_number)) for r in invoices]
     declared_refs = [normalize_identifier(value(x)) for x in canonical.invoice_references] if canonical else []
@@ -405,6 +448,10 @@ def run_checks(dossier: DossierInput, *, authorized_acceptors: frozenset[str] = 
     add("DF-13", "B", "NOT_CHECKED" if not refs_ok or not declared_refs or None in declared_refs else "PASS" if sorted(inv_refs) == sorted(declared_refs) else "ERROR",
         "All declaration Invoice references must match identified active commercial invoices exactly.", declared=declared_refs, expected=inv_refs,
         sources=[_source(r, r.invoice, "invoice_number") for r in invoices])
+    if draft and set(draft.invoice_dates).difference(inv_refs):
+        add("DF-14", "B", "ERROR", "Declared invoice dates contain references outside the eligible invoices in this dossier.",
+            key="unexpected-invoice-date-reference", declared=sorted(draft.invoice_dates),
+            sources=[_source(r, r.invoice, "invoice_number") for r in invoices])
     for record in invoices:
         inv = record.invoice
         ref = value(inv.invoice_number)
@@ -517,6 +564,21 @@ def run_checks(dossier: DossierInput, *, authorized_acceptors: frozenset[str] = 
             packing_record, packing_item = packing_rows[match.packing_index]
             if normalize_identifier(value(record.invoice.invoice_number)) in _packing_invoice_refs(packing_record):
                 packed = packing_item
+        if declaration and draft and (identifiers := draft.item_identifiers.get(item_refs[i])):
+            invoice_index = next(j for j, row in enumerate(record.invoice.items) if row is item)
+            for name, field in identifiers:
+                if field is None:
+                    continue
+                expected = normalize_identifier(value(getattr(item, name)))
+                declared = normalize_identifier(value(field))
+                evidence = _source(record, item, name)
+                if evidence:
+                    evidence.field_path = f"items[{invoice_index}].{name}"
+                status = "NOT_CHECKED" if declared is None or expected is None else "PASS" if declared == expected else "ERROR"
+                add("DF-22-IDENTIFIER", "B", status,
+                    "Supplied item code and model are compared exactly with the matched Invoice line.",
+                    key=f"declared-item:{i}:{name}", declared=declared, expected=expected,
+                    required=record.meta.document_id, sources=[evidence])
         qty = value(item.quantity)
         unit = normalize_unit(value(item.unit))
         item_known = bool(item_known and declaration and packed and qty is not None and unit
@@ -570,12 +632,24 @@ def run_checks(dossier: DossierInput, *, authorized_acceptors: frozenset[str] = 
         evidence = dossier.applicability_evidence.get(name)
         supporting = [r for r in dossier.supporting_documents if r.kind == kind and _eligible(r, dossier.scope)]
         source_references = {normalize_identifier(value(item)) for r in supporting for item in r.references}
-        permit_references = {normalize_identifier(value(item)) for line in decl_items for item in line.permit_references}
-        references_known = bool(supporting and source_references and None not in source_references)
-        if kind != "CERTIFICATE_OF_ORIGIN":
-            references_known = references_known and bool(permit_references) and None not in permit_references
-        status = "NOT_CHECKED" if applicable is None or not _evidence(evidence) else "NOT_APPLICABLE" if applicable is False else "NOT_CHECKED" if not references_known else "PASS" if kind == "CERTIFICATE_OF_ORIGIN" or source_references <= permit_references else "ERROR"
-        add("DF-24", "C", status, "Conditional documents require explicit applicability and actual eligible document evidence; references alone are insufficient.", key=f"conditional:{name}")
+        if kind == "CERTIFICATE_OF_ORIGIN":
+            declared_references = {normalize_identifier(value(item)) for item in draft.origin_certificate_references} if draft else set()
+            matches = source_references == declared_references
+        else:
+            declared_references = {normalize_identifier(value(item)) for line in decl_items for item in line.permit_references}
+            matches = source_references <= declared_references
+        references_known = bool(supporting and source_references and declared_references
+                                and None not in source_references and None not in declared_references)
+        if applicable is None or not _evidence(evidence):
+            status = "NOT_CHECKED"
+        elif applicable is False:
+            status = "ERROR" if kind == "CERTIFICATE_OF_ORIGIN" and declared_references else "NOT_APPLICABLE"
+        else:
+            status = "NOT_CHECKED" if not references_known else "PASS" if matches else "ERROR"
+        sources = [field for record in supporting for field in _list_sources(record, record, "references")]
+        add("DF-24", "C", status,
+            "Confirm applicability and bind the declared reference to the actual document. This check covers presence and identity.",
+            key=f"conditional:{name}", sources=sources, declared=sorted(str(ref) for ref in declared_references))
     all_declared_permits = {normalize_identifier(value(item)) for line in decl_items for item in line.permit_references}
     if all_declared_permits:
         bound_refs = {normalize_identifier(value(item)) for r in dossier.supporting_documents
@@ -609,7 +683,7 @@ def run_checks(dossier: DossierInput, *, authorized_acceptors: frozenset[str] = 
         check_id=str(uuid4()), input_hash=dossier_fingerprint(dossier), source_input_hash=source_snapshot_hash(dossier),
         created_at=datetime.now(timezone.utc), registry_version=registry.registry_version if registry else None, checks=findings, coverage=coverage,
         declaration_compliance="BLOCK" if any(f.lane == "B" for f in blockers) else "PASS",
-        document_reconciliation="OPEN" if any(f.accepted_exception_id is None for f in open_findings) else "OPEN_ACCEPTED" if open_findings else "NOT_CHECKED" if any(f.lane == "A" and f.status == "NOT_CHECKED" for f in findings) else "RECONCILED",
+        document_reconciliation="OPEN" if any(f.accepted_exception_id is None for f in open_findings) else "OPEN_ACCEPTED" if open_findings else "NOT_CHECKED" if any(f.critical and f.lane == "A" and f.status == "NOT_CHECKED" for f in findings) else "RECONCILED",
         readiness="BLOCK" if blockers else "READY",
         limitations=["Owner operational policy, not universal law.", "HS checks cover supplied identifier shape, not legal classification.",
                      "Exact local catalogs, applicability and revision evidence remain operator responsibilities.",

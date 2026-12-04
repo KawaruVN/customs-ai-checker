@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 
 from fastapi.testclient import TestClient
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 import pytest
 
 from customs_ai.checks.engine import source_snapshot_hash
@@ -123,8 +123,9 @@ def test_complete_reviewed_dossier_is_reachable_through_http_without_forged_unit
     assert stored["transports"][0]["meta"]["reviewed_by"] == "local-reviewer"
 
 
-def native_air(client, *, packing_pieces="2", packing_gross="113", awb_gross="113.00", house_marker=False):
-    shipment = workspace.create(client)
+def native_dossier(client, *, packing_pieces="2", packing_gross="113", transport_gross="113.00",
+                   house_marker=False, mode="AIR", supporting=None, seals=False):
+    shipment = workspace.create(client, mode)
     base = f"/v1/shipments/{shipment}"
     uploaded = {}
 
@@ -144,34 +145,48 @@ def native_air(client, *, packing_pieces="2", packing_gross="113", awb_gross="11
         ["COMMERCIAL INVOICE"], ["INVOICE NO", "000INV"], ["INVOICE DATE", "2026-01-02"],
         ["SELLER TAX ID", "000456"], ["BUYER TAX ID", "000123"], ["CURRENCY", "USD"],
         ["INCOTERM", "CIF"], ["TOTAL AMOUNT", "10.00"], [],
-        ["ITEM NO", "ITEM CODE", "DESCRIPTION", "QTY", "UNIT", "UNIT PRICE", "AMOUNT", "ORIGIN"],
-        ["1", "000P", "Pump", "2", "PCS", "5.00", "10.00", "VN"],
+        ["ITEM NO", "ITEM CODE", "DESCRIPTION", "QTY", "UNIT", "UNIT PRICE", "AMOUNT", "ORIGIN", "MODEL"],
+        ["1", "000P", "Pump", "2", "PCS", "5.00", "10.00", "VN", "000M"],
     ])
     upload_book("packing.xlsx", [
         ["PACKING LIST"], ["PACKING LIST NO", "000002"], ["INVOICE NO", "000INV"],
         ["TOTAL PACKAGES", packing_pieces], ["TOTAL GROSS WEIGHT", packing_gross], ["PACKAGE TYPE", "PCS"],
         ["WEIGHT UNIT", "KG"], [], ["ITEM CODE", "DESCRIPTION", "QTY", "UNIT"], ["000P", "Pump", "2", "PCS"],
     ])
-    uploaded.update([workspace.upload(client, shipment, [
-        "AIR WAYBILL", "AWB NO: 000BILL", "SHIPPER TAX ID: 000456", "CONSIGNEE TAX ID: 000123",
-        "NO. OF PIECES: 2", "PACKAGE TYPE: PCS", f"GROSS WEIGHT: {awb_gross}", "WEIGHT UNIT: KG",
-        "FLIGHT NO: XX123", "ETA: 2026-01-04",
-    ], "awb.pdf"), workspace.upload(client, shipment, [
-        "ARRIVAL NOTICE", ("HAWB NO: 000BILL" if house_marker else "AWB NO: 000BILL"), "ACTUAL PIECES: 2", "PACKAGE TYPE: PCS",
-        "GROSS WEIGHT: 113.00", "WEIGHT UNIT: KG", "FLIGHT NO: XX123", "ETA: 2026-01-04",
-        "ACTUAL ARRIVAL DATE: 2026-01-05", "NOTIFY PARTY TAX ID: 000123",
-    ], "an.pdf")])
+    is_air = mode == "AIR"
+    reference = "AWB NO: 000BILL" if is_air else "B/L NO: 000BILL"
+    movement = ["FLIGHT NO: XX123"] if is_air else ["VESSEL: Synthetic Vessel", "VOYAGE: 0001E", "CONTAINER NO: CSQU3054383"]
+    transport_title, kind = ("AIR WAYBILL", "AIR_WAYBILL") if is_air else ("BILL OF LADING", "BILL_OF_LADING")
+    transport = [transport_title, reference, "SHIPPER TAX ID: 000456", "CONSIGNEE TAX ID: 000123",
+                 "NO. OF PIECES: 2", "PACKAGE TYPE: PCS", f"GROSS WEIGHT: {transport_gross}", "WEIGHT UNIT: KG",
+                 *movement, "ETA: 2026-01-04"]
+    arrival = ["ARRIVAL NOTICE", "HAWB NO: 000BILL" if house_marker else reference, "ACTUAL PIECES: 2", "PACKAGE TYPE: PCS",
+               "GROSS WEIGHT: 113.00", "WEIGHT UNIT: KG", *movement, "ETA: 2026-01-04",
+               "ACTUAL ARRIVAL DATE: 2026-01-05", "NOTIFY PARTY TAX ID: 000123"]
+    if not is_air:
+        arrival.append("LOADING PLACE: AN PLACE A")
+        transport.append("PORT OF LOADING: AN PLACE A")
+    if seals:
+        arrival.append("SEAL NO: 00027A")
+        transport.append("SEAL NO: 00027A")
+    uploaded.update([workspace.upload(client, shipment, transport, "transport.pdf"),
+                     workspace.upload(client, shipment, arrival, "an.pdf")])
+    if supporting:
+        uploaded.update([workspace.upload(client, shipment, supporting, "supporting.pdf")])
     processed = client.post(base + "/process").json()
-    assert {row.get("kind") for row in processed["outcomes"]} == {
-        "COMMERCIAL_INVOICE", "PACKING_LIST", "AIR_WAYBILL", "ARRIVAL_NOTICE",
-    }, processed["outcomes"]
+    expected_kinds = {
+        "COMMERCIAL_INVOICE", "PACKING_LIST", kind, "ARRIVAL_NOTICE",
+    }
+    if supporting:
+        expected_kinds.add("CERTIFICATE_OF_ORIGIN" if supporting[0] == "CERTIFICATE OF ORIGIN" else "PERMIT")
+    assert {row.get("kind") for row in processed["outcomes"]} == expected_kinds, processed["outcomes"]
     candidate = DossierInput.model_validate(processed["candidate"])
     assert candidate.invoices[0].invoice.items[0].item_code.cell == "B11"
     assert candidate.packing_lists[0].packing_list.items[0].item_code.cell == "A10"
     assert candidate.packing_lists[0].weight_unit.cell == "B7"
     assert candidate.arrival_notices[0].gross_weight.page == 1
 
-    dossier = checking.case()
+    dossier = checking.case(mode)
     dossier.scope = shipment
     for family in ("invoices", "packing_lists", "transports", "arrival_notices"):
         records = getattr(candidate, family)
@@ -182,12 +197,22 @@ def native_air(client, *, packing_pieces="2", packing_gross="113", awb_gross="11
         record.meta.active_evidence = "Operator compared all original synthetic documents and confirmed same lot"
         record.meta.requires_review = False
         setattr(dossier, family, records)
-    dossier.declaration.flight = checking.manual("XX123")
+    for record in candidate.supporting_documents:
+        record.meta.active_confirmed = True
+        record.meta.hierarchy = "DIRECT"
+        record.meta.active_evidence = "Operator confirmed reference and scope on the original synthetic supporting document"
+    dossier.supporting_documents = candidate.supporting_documents
+    if is_air:
+        dossier.declaration.flight = checking.manual("XX123")
+    else:
+        dossier.declaration.containers = [checking.manual("CSQU3054383")]
+    if seals:
+        dossier.declaration.seals = [checking.manual("00027A")]
     return shipment, base, dossier, uploaded
 
 
 def test_air_golden_dossier_from_native_files_through_correction_and_recheck(client):
-    shipment, base, dossier, uploaded = native_air(client)
+    shipment, base, dossier, uploaded = native_dossier(client)
     dossier.declaration.gross_weight = checking.manual(checking.Decimal("108"))
     saved = workspace.save(client, shipment, dossier.model_dump(mode="json"))
     assert saved.status_code == 200, saved.text
@@ -209,8 +234,69 @@ def test_air_golden_dossier_from_native_files_through_correction_and_recheck(cli
         assert Path(SourceDocumentRepository().get_by_document_id(doc_id).stored_path).read_bytes() == original
 
 
+def test_sea_native_files_require_correct_loading_place_and_export_saved_evidence(client):
+    shipment, base, dossier, _ = native_dossier(client, mode="SEA", seals=True)
+    dossier.declaration.loading_place_code = checking.manual("EXACT-B")
+    data = dossier.model_dump(mode="json")
+    data["declaration"]["item_identifiers"] = {
+        "1": {"item_code": checking.manual("000P").model_dump(mode="json"),
+              "model": checking.manual("000M").model_dump(mode="json")},
+    }
+    assert workspace.save(client, shipment, data).status_code == 200
+    wrong = client.post(base + "/checks").json()
+    location = next(row for row in wrong["report"]["checks"] if row["field_id"] == "DF-02" and row["lane"] == "B")
+    assert location["status"] == "ERROR" and location["required_value"] == "EXACT-A"
+
+    data["declaration"]["loading_place_code"] = checking.manual("EXACT-A").model_dump(mode="json")
+    assert workspace.save(client, shipment, data, version=1).status_code == 200
+    current = client.post(base + "/checks").json()
+    assert current["report"]["readiness"] == "READY", current["report"]["coverage"]
+    assert current["report"]["coverage"]["DF-10-SEALS"] == "PASS"
+    report = client.get(base + "/export.xlsx")
+    assert report.status_code == 200 and report.headers["content-disposition"].endswith('"customs-check-report.xlsx"')
+    exported = load_workbook(BytesIO(report.content), read_only=True)
+    assert exported.sheetnames == ["Tổng quan", "Kiểm tra", "Bằng chứng"]
+    assert dict(exported["Tổng quan"].values)["Sẵn sàng hiện tại"] == "READY"
+    assert any(row[1] == "invoice.xlsx" and row[5] == "000M" and row[10] == "I11" for row in exported["Bằng chứng"].values)
+    exported.close()
+    prior = load_workbook(BytesIO(client.get(base + "/export.xlsx", params={"report_id": wrong["report_id"]}).content), read_only=True)
+    assert dict(prior["Tổng quan"].values)["Sẵn sàng hiện tại"] == "BLOCK"
+    assert dict(prior["Tổng quan"].values)["Tình trạng báo cáo"].startswith("CŨ")
+    prior.close()
+
+
+@pytest.mark.parametrize("kind,title,label,requirement", [
+    ("CERTIFICATE_OF_ORIGIN", "CERTIFICATE OF ORIGIN", "CERTIFICATE NO", "certificate_of_origin"),
+    ("PERMIT", "IMPORT PERMIT", "PERMIT NO", "permits"),
+])
+def test_conditional_reference_links_to_real_uploaded_file(client, kind, title, label, requirement):
+    shipment, base, dossier, _ = native_dossier(client, supporting=[title, f"{label}: 00057/AB"])
+    record, = dossier.supporting_documents
+    assert record.kind == kind
+    reference, = record.references
+    assert reference.normalized_value == "00057/AB" and reference.page == 1
+    assert client.get(base + f"/documents/{record.meta.document_id}/evidence").json()["supporting"]["kind"] == kind
+    dossier.conditional_requirements[requirement] = True
+    dossier.applicability_evidence[requirement] = "Synthetic policy requires the original document for this goods line"
+    draft = dossier.model_dump(mode="json")
+    assert workspace.save(client, shipment, draft).status_code == 200
+    assert client.post(base + "/checks").json()["report"]["readiness"] == "BLOCK"
+    entered = [checking.manual("00057/AB").model_dump(mode="json")]
+    if kind == "CERTIFICATE_OF_ORIGIN":
+        draft["declaration"]["origin_certificate_references"] = entered
+    else:
+        draft["declaration"]["canonical"]["items"][0]["permit_references"] = entered
+    assert workspace.save(client, shipment, draft, version=1).status_code == 200
+    checked = client.post(base + "/checks").json()["report"]
+    assert checked["readiness"] == "READY", checked["coverage"]
+    finding = next(row for row in checked["checks"] if row["finding_key"] == f"conditional:{requirement}")
+    assert finding["source_values"][0]["page"] == 1
+    draft["supporting_documents"][0]["references"][0]["normalized_value"] = "FORGED-00057"
+    assert workspace.save(client, shipment, draft, version=2).status_code == 422
+
+
 def test_native_packing_totals_conflict_keeps_both_original_values_and_blocks(client):
-    shipment, base, dossier, _ = native_air(client, packing_pieces="7", packing_gross="999")
+    shipment, base, dossier, _ = native_dossier(client, packing_pieces="7", packing_gross="999")
     assert workspace.save(client, shipment, dossier.model_dump(mode="json")).status_code == 200
     checked = client.post(base + "/checks").json()["report"]
     assert checked["readiness"] == "BLOCK" and checked["document_reconciliation"] == "OPEN"
@@ -224,7 +310,7 @@ def test_native_packing_totals_conflict_keeps_both_original_values_and_blocks(cl
 
 
 def test_explicit_house_label_cannot_be_downgraded_to_direct_by_client(client):
-    shipment, _, dossier, _ = native_air(client, house_marker=True)
+    shipment, _, dossier, _ = native_dossier(client, house_marker=True)
     response = workspace.save(client, shipment, dossier.model_dump(mode="json"))
     assert response.status_code == 409, response.text
     assert "master or house Arrival Notice" in response.json()["detail"]
@@ -233,7 +319,7 @@ def test_explicit_house_label_cannot_be_downgraded_to_direct_by_client(client):
 def test_source_proposal_requires_credential_and_cannot_erase_original_awb_an_conflict(client, monkeypatch):
     token = "synthetic-source-review-token-" + "1" * 32
     monkeypatch.setenv("CHECKER_REVIEWER_TOKENS", json.dumps({"Authenticated Reviewer": token}))
-    shipment, base, dossier, _ = native_air(client, awb_gross="108.00")
+    shipment, base, dossier, _ = native_dossier(client, transport_gross="108.00")
     dossier.declaration.gross_weight = checking.manual(checking.Decimal("108"))
     first = workspace.save(client, shipment, dossier.model_dump(mode="json"))
     assert first.status_code == 200, first.text

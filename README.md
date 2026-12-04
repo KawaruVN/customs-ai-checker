@@ -84,8 +84,9 @@ python -m pip install -e ".[test]"
 Mở [ứng dụng](http://127.0.0.1:8000/) trong trình duyệt. Tạo hồ sơ AIR hoặc SEA,
 tải Invoice, Packing List, vận đơn và Arrival Notice lên. Sau khi trích xuất, mở
 chi tiết từng chứng từ, xác nhận đúng lô và bản đang có hiệu lực, nhập tờ khai và
-bằng chứng. Lưu bản nháp rồi chọn **Chạy kiểm tra**. Có thể xuất báo cáo JSON, xem
-lịch sử và lưu bản sửa để kiểm tra lại. Xem [hướng dẫn sử dụng và giới hạn](docs/V1_LOCAL_WORKSPACE.md).
+bằng chứng. Lưu bản nháp rồi chọn **Chạy kiểm tra**. Có thể xuất báo cáo Excel
+hoặc JSON, xem lịch sử và lưu bản sửa để kiểm tra lại.
+Xem [hướng dẫn sử dụng và giới hạn](docs/V1_LOCAL_WORKSPACE.md).
 
 ### Ingestion API
 
@@ -188,7 +189,7 @@ Không commit:
 
 ## 8. Current Status
 
-Current phase: V1 integrated local workspace, pending independent review by Gemini.
+Current phase: V1 local acceptance candidate, pending independent re-review.
 Transport extraction, Arrival Notice evidence, structured declaration intake,
 deterministic reconciliation, reports and correction history are available on
 `codex/v1-completion`. See the [developer handoff](reviews/V1-DEVELOPER-HANDOFF.md)
