@@ -72,25 +72,20 @@ V1 tập trung vào:
 - AI provider abstraction
 - Streamlit hoặc UI mỏng cho prototype nội bộ
 
-### Khởi chạy application
+### Chạy ứng dụng trên máy Windows
 
-Cài dependencies:
+Mở PowerShell trong thư mục dự án. Cài gói một lần rồi chạy:
 
-```bash
-pip install -e ".[test]"
+```powershell
+python -m pip install -e ".[test]"
+.\scripts\run-local.ps1
 ```
 
-Chạy server:
-
-```bash
-uvicorn customs_ai.main:app --reload
-```
-
-Health endpoint:
-
-```text
-GET http://127.0.0.1:8000/health
-```
+Mở [ứng dụng](http://127.0.0.1:8000/) trong trình duyệt. Tạo hồ sơ AIR hoặc SEA,
+tải Invoice, Packing List, vận đơn và Arrival Notice lên. Sau khi trích xuất, mở
+chi tiết từng chứng từ, xác nhận đúng lô và bản đang có hiệu lực, nhập tờ khai và
+bằng chứng. Lưu bản nháp rồi chọn **Chạy kiểm tra**. Có thể xuất báo cáo JSON, xem
+lịch sử và lưu bản sửa để kiểm tra lại. Xem [hướng dẫn sử dụng và giới hạn](docs/V1_LOCAL_WORKSPACE.md).
 
 ### Ingestion API
 
@@ -193,29 +188,13 @@ Không commit:
 
 ## 8. Current Status
 
-Current phase: `TASK-008 — Transport Document Extraction` (Phase: `V1 — Document Understanding`)
-
-Current work: `TASK-008 — Transport Document Extraction` (In progress; docs amendment closed via commit `c8032cc`).
-
-Next task: `TASK-008A — Transport Foundation & Contracts` (TODO — Công việc tiếp theo; vẫn ở trạng thái TODO cho đến khi Codex thực sự bắt đầu theo ủy quyền; B/L–AWB only, exactly 24 header + 2 reference-list paths; Parent Epic: TASK-008).
-
-Reported baseline from TASK-007 closure: 1422 passed, 0 failed, 0 skipped, 2 warnings (Python 3.13.14, pytest 9.1.1). Pytest NOT RUN for this docs-only amendment; these numbers were not reverified in this run.
-
-Planned execution order: docs amendment closure → TASK-008A..E sequentially →
-[TASK-016 Arrival Notice & Operational Evidence](tasks/todo/TASK-016-arrival-notice-evidence.md)
-(contracts → classification/extraction → service/persistence → integration/regression) →
-[TASK-017 Declaration Intake](tasks/todo/TASK-017-declaration-intake.md) (structured/manual first) →
-TASK-009 Normalization → TASK-010 Document Relationship + Item Matching → TASK-011 Rule Engine
-Foundation → TASK-012 A document ↔ document / B required source ↔ declaration + coverage →
-TASK-013 Report → TASK-014 correction/recheck → TASK-015 golden regression. Existing 009–015
-IDs keep their purpose. ROAD/RAIL/MULTIMODAL are inventory/extension design only.
-
-Policy and proposed technical scope:
-[ADR-004](docs/decisions/ADR-004-arrival-declaration-source-policy.md),
-[document inventory](docs/DOCUMENT_INVENTORY.md),
-[field/source/coverage matrix](docs/DECLARATION_FIELD_SOURCE_MATRIX.md).
-Owner source requirements are recorded; proposed AN/declaration contracts and checks
-remain unimplemented. Extraction success does not mean dossier PASS.
+Current phase: V1 integrated local workspace, pending independent review by Gemini.
+Transport extraction, Arrival Notice evidence, structured declaration intake,
+deterministic reconciliation, reports and correction history are available on
+`codex/v1-completion`. See the [developer handoff](reviews/V1-DEVELOPER-HANDOFF.md)
+for verification and coverage against TASK-008, TASK-016, TASK-017, and TASK-009–015.
+The earlier [TASK-008A baseline and focused results](tasks/in_progress/TASK-008A-transport-foundation.md)
+are historical test runs.
 
 > [!NOTE]
 > **Phạm vi hoàn thành V1 của TASK-007:**
