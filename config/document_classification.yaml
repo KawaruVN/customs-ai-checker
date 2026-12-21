@@ -15,6 +15,9 @@ clues:
       - "INVOICE NUMBER"
       - "UNIT PRICE"
       - "TOTAL AMOUNT"
+    pdf_supporting_headings:
+      - "INVOICE 发票"
+      - "INVOICE 發票"
   PACKING_LIST:
     strong:
       - "PACKING LIST"
