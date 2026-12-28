@@ -12,7 +12,6 @@ import math
 import re
 from typing import Any
 
-from openpyxl.utils.cell import column_index_from_string, get_column_letter, range_boundaries
 from pydantic import ValidationError
 
 from customs_ai.domain.enums import ValueOrigin
@@ -23,7 +22,8 @@ from customs_ai.extraction.mapper import parse_date, parse_decimal
 from customs_ai.extraction.models import ExtractionCandidate, ExtractionIssue
 from customs_ai.extraction.packing_config import PackingExtractionConfig, load_packing_extraction_config
 from customs_ai.extraction.packing_models import PackingListHeaderExtractionResult
-from customs_ai.parsers.models import ParsedCell, ParsedPdfDocument, ParsedSheet, ParsedWorkbook
+from customs_ai.parsers.models import ParsedCell, ParsedPdfDocument, ParsedWorkbook
+from customs_ai.parsers.workbook_safety import is_formula, sheet_grid
 from customs_ai.vision.enums import TextResolutionSource, VerificationLevel
 from customs_ai.vision.evaluator import TextQualityEvaluator
 from customs_ai.vision.models import ResolvedPdfDocument
@@ -140,10 +140,7 @@ class DeterministicPackingHeaderExtractor:
         return [(label, text[end:boundaries[i + 1][0] if i + 1 < len(boundaries) else len(text)])
                 for i, (_, label, end) in enumerate(boundaries)]
 
-    @staticmethod
-    def _formula(cell: ParsedCell) -> bool:
-        return (cell.is_formula or cell.data_type.lower() == "f"
-                or isinstance(cell.raw_value, str) and cell.raw_value.lstrip().startswith("="))
+    _formula = staticmethod(is_formula)
 
     @staticmethod
     def _raw(value: Any) -> str:
@@ -268,34 +265,7 @@ class DeterministicPackingHeaderExtractor:
                     self._observe(label.path, raw, raw, document.document_id, observations, issues,
                                   page=page.page, confidence=confidence)
 
-    @staticmethod
-    def _sheet_grid(sheet: ParsedSheet):
-        """Reject internally inconsistent coordinates/merges before any selection."""
-        grid = {}
-        for cell in sheet.cells:
-            if (cell.row < 1 or cell.column < 1 or cell.row > 1048576 or cell.column > 16384
-                    or cell.coordinate != f"{get_column_letter(cell.column)}{cell.row}"
-                    or (cell.row, cell.column) in grid):
-                raise ValueError("Invalid cell metadata")
-            grid[cell.row, cell.column] = cell
-        ranges = []
-        for raw_range in sheet.merged_ranges:
-            left, top, right, bottom = range_boundaries(raw_range)
-            if (None in (left, top, right, bottom) or not 1 <= left <= right <= 16384
-                    or not 1 <= top <= bottom <= 1048576):
-                raise ValueError("Invalid merged metadata")
-            rect = left, top, right, bottom
-            if any(left <= r and right >= l and top <= b and bottom >= t for l, t, r, b in ranges):
-                raise ValueError("Overlapping merged metadata")
-            ranges.append(rect)
-            for (row, col), cell in grid.items():
-                if (left <= col <= right and top <= row <= bottom and (row, col) != (top, left)
-                        and cell.raw_value is not None):
-                    raise ValueError("Populated merged interior")
-        hidden = {column_index_from_string(col) for col in sheet.hidden_columns}
-        if any(not 1 <= col <= 16384 for col in hidden) or any(row < 1 for row in sheet.hidden_rows):
-            raise ValueError("Invalid visibility metadata")
-        return grid, ranges, hidden
+    _sheet_grid = staticmethod(sheet_grid)
 
     @staticmethod
     def _right_column(cell: ParsedCell, ranges) -> int:

@@ -12,6 +12,7 @@ import re
 
 from pydantic import Field
 
+from customs_ai.classification.document_purpose import DocumentPurpose, document_purpose, visible_text
 from customs_ai.domain.dossier import ArrivalNotice, DocumentMeta, DossierModel, Mode
 from customs_ai.domain.enums import ValueOrigin
 from customs_ai.domain.schema import CanonicalField, Party
@@ -43,8 +44,6 @@ ALIASES = {
     "notify_party.address": ("NOTIFY PARTY ADDRESS", "ĐỊA CHỈ BÊN ĐƯỢC THÔNG BÁO", "通知方地址"),
     "notify_party.tax_id": ("NOTIFY PARTY TAX ID", "MÃ SỐ THUẾ BÊN ĐƯỢC THÔNG BÁO", "通知方税号", "通知方稅號"),
 }
-_TITLES = frozenset({"ARRIVAL NOTICE", "THÔNG BÁO HÀNG ĐẾN", "GIẤY BÁO HÀNG ĐẾN", "到货通知", "到貨通知", "到港通知"})
-_OTHER_TITLES = frozenset({"COMMERCIAL INVOICE", "PACKING LIST", "AIR WAYBILL", "BILL OF LADING", "SEA WAYBILL", "CARGO MANIFEST"})
 _NUMERIC = frozenset({"actual_pieces", "gross_weight", "net_weight", "chargeable_weight"})
 _DATES = frozenset({"eta", "actual_arrival"})
 _REFERENCE_LISTS = frozenset({"containers", "seals"})
@@ -103,26 +102,6 @@ class DeterministicArrivalExtractor(DeterministicPackingHeaderExtractor):
                                         extraction_method="deterministic_arrival")
         observations.append(_Observation(candidate, parsed, bool(code)))
 
-    @staticmethod
-    def _title_lines(document):
-        if isinstance(document, ParsedPdfDocument):
-            return [line.strip().upper() for page in document.pages for line in page.text.splitlines()]
-        lines = []
-        for sheet in document.sheets:
-            grid, ranges, hidden = DeterministicPackingHeaderExtractor._sheet_grid(sheet)
-            for cell in sheet.cells:
-                if sheet.state != "visible" or cell.row in sheet.hidden_rows or cell.column in hidden:
-                    continue
-                if DeterministicPackingHeaderExtractor._formula(cell):
-                    continue
-                if any(left <= cell.column <= right and top <= cell.row <= bottom and
-                       (any(top <= row <= bottom for row in sheet.hidden_rows) or any(left <= col <= right for col in hidden))
-                       for left, top, right, bottom in ranges):
-                    continue
-                if type(cell.raw_value) is str:
-                    lines.extend(line.strip().upper() for line in cell.raw_value.splitlines())
-        return lines
-
     def extract(self, document: ParsedPdfDocument | ParsedWorkbook, *, mode: Mode, meta: DocumentMeta | None = None) -> ArrivalExtractionResult:
         identity = document.document_id
         source_meta = DocumentMeta.model_validate(meta.model_dump(mode="python")) if meta is not None else DocumentMeta(document_id=identity)
@@ -135,12 +114,12 @@ class DeterministicArrivalExtractor(DeterministicPackingHeaderExtractor):
             if type(document) not in (ParsedPdfDocument, ParsedWorkbook):
                 raise ValueError("Unsupported Arrival Notice input.")
             document = type(document).model_validate(document.model_dump(mode="python", warnings="error"))
-            lines = set(self._title_lines(document))
-            if not lines.intersection(_TITLES) or lines.intersection(_OTHER_TITLES):
+            text = visible_text(document)
+            if document_purpose(text) != DocumentPurpose.ARRIVAL_NOTICE:
                 empty.meta.requires_review = True
                 return ArrivalExtractionResult(arrival_notice=empty, status=ExtractionStatus.NEEDS_REVIEW,
                                                issues=[_issue("ARRIVAL_KIND_NOT_ESTABLISHED")])
-            if any(_COMBINED_WEIGHTS.match(line) for line in lines):
+            if any(_COMBINED_WEIGHTS.match(line.strip().upper()) for line in text.splitlines()):
                 issues.append(_issue("AMBIGUOUS_ARRIVAL_VALUE", "gross_weight"))
             hierarchy = explicit_bill_hierarchy(document)
             if hierarchy:

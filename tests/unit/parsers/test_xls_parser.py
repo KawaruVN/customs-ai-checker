@@ -1,4 +1,5 @@
 import hashlib
+from struct import pack
 
 import pytest
 
@@ -37,6 +38,7 @@ def test_xls_basic_cells_sheet_order_and_merged_ranges(tmp_path):
     assert _cell(parsed.sheets[0], "A1").raw_value == "Legacy"
     assert _cell(parsed.sheets[0], "B2").raw_value == 42.5
     assert "A4:C4" in parsed.sheets[0].merged_ranges
+    assert [(c.coordinate, c.raw_value) for c in parsed.sheets[0].cells if c.row == 4] == [("A4", "Merged")]
     assert _cell(parsed.sheets[1], "A1").raw_value == "测试"
 
 
@@ -57,3 +59,35 @@ def test_xls_source_file_remains_unchanged(tmp_path):
     XlsParser().parse("DOC-HASH-XLS", path)
 
     assert hashlib.sha256(path.read_bytes()).hexdigest() == before
+
+
+def test_xls_numeric_formula_cache_retains_formula_provenance(tmp_path, monkeypatch):
+    from customs_ai.extraction.headers import extract_invoice_headers
+
+    formula_record = xlwt.BIFFRecords.FormulaRecord
+
+    class CalculatedFormula(formula_record):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._rec_data = self._rec_data[:6] + pack("<d", 10.0) + self._rec_data[14:]
+
+    monkeypatch.setattr(xlwt.BIFFRecords, "FormulaRecord", CalculatedFormula)
+    workbook = xlwt.Workbook()
+    first = workbook.add_sheet("Invoice")
+    first.write(0, 0, "COMMERCIAL INVOICE")
+    first.write(1, 0, "TOTAL AMOUNT")
+    first.write(1, 1, xlwt.Formula("5+5"))
+    second = workbook.add_sheet("Ordinary")
+    second.write(1, 1, 10.0)
+    path = tmp_path / "cached.xls"
+    workbook.save(str(path))
+    original = path.read_bytes()
+
+    parsed = XlsParser().parse("SYNTHETIC-XLS", path)
+    cached = _cell(parsed.sheets[0], "B2")
+    assert cached.is_formula and cached.data_type == "f" and cached.displayed_value is None
+    assert not _cell(parsed.sheets[1], "B2").is_formula
+    result = extract_invoice_headers(parsed)
+    assert result.invoice.total_amount is None
+    assert any(issue.code == "UNRESOLVED_FORMULA_FIELD" for issue in result.issues)
+    assert path.read_bytes() == original

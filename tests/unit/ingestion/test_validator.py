@@ -69,6 +69,21 @@ def test_ooxml_xlsx_and_docx_valid(tmp_path):
     validate_content_signature(docx, ".docx")
 
 
+def test_ooxml_budget_is_checked_during_upload_and_before_xlsx_parsing(tmp_path, monkeypatch):
+    from customs_ai.ingestion import validator
+    from customs_ai.parsers.errors import FileCorruptedError
+    from customs_ai.parsers.excel import XlsxParser
+
+    monkeypatch.setattr(validator, "_OOXML_MAX_EXPANDED_BYTES", 80)
+    workbook = tmp_path / "oversized.xlsx"
+    with zipfile.ZipFile(workbook, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("xl/workbook.xml", b"A" * 256)
+    with pytest.raises(FileInvalidContentError):
+        validate_content_signature(workbook, ".xlsx")
+    with pytest.raises(FileCorruptedError):
+        XlsxParser().parse("SYNTHETIC", workbook)
+
+
 def test_ooxml_cross_rename_rejected(tmp_path):
     xlsx = make_ooxml(tmp_path, ["xl/workbook.xml"], "a.xlsx")
     docx = make_ooxml(tmp_path, ["word/document.xml"], "a.docx")

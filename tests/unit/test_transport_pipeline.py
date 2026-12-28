@@ -166,6 +166,19 @@ def test_unsupported_purpose_remains_blocked_even_with_embedded_full_awb_heading
     assert exact_transport_kind(pdf(title + "\nAIR WAYBILL\nAWB NO: 00123456789")) is None
 
 
+@pytest.mark.parametrize("title", [
+    "GIẤY THÔNG BÁO HÀNG ĐẾN", "TRUCK WAYBILL NO: X", "VẬN ĐƠN ĐƯỜNG BỘ", "MODE OF TRANSPORT: ROAD",
+])
+def test_unsupported_purpose_vetoes_transport_regardless_of_heading_order(title):
+    assert exact_transport_kind(pdf(f"{title}\nBILL OF LADING\nB/L NO: 000001")) is None
+    assert exact_transport_kind(pdf(f"BILL OF LADING\n{title}\nB/L NO: 000001")) is None
+
+
+def test_hidden_and_formula_titles_cannot_veto_a_visible_bill():
+    document = book([["TRUCK WAYBILL"], ["BILL OF LADING"], ['="ARRIVAL NOTICE"']], hidden_rows=[1])
+    assert exact_transport_kind(document) == DocumentType.BILL_OF_LADING
+
+
 def test_same_as_consignee_is_unresolved_and_never_copied_as_identity():
     result = DeterministicTransportHeaderExtractor().extract(pdf("BILL OF LADING\nCONSIGNEE: Source Party\nNOTIFY PARTY: SAME AS CONSIGNEE"))
     assert result.transport_document.consignee.name.normalized_value == "Source Party"

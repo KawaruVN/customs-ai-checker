@@ -130,6 +130,55 @@ def test_real_two_page_native_pdf_uses_physical_page_and_zero_vision():
     assert open(item.stored_path, "rb").read() == raw
 
 
+@pytest.mark.parametrize("road_heading", [
+    "TRUCK WAYBILL NO: QA-ROAD-000001",
+    "SHIPPER: Synthetic Party TRUCK WAYBILL NO: QA-ROAD-000001",
+])
+def test_truck_waybill_with_sea_bill_heading_is_not_classified_or_saved_as_a_bill(road_heading):
+    from customs_ai.application.parsing import DocumentParsingService
+    from customs_ai.classification.config import load_classification_config
+    from customs_ai.classification.deterministic import DeterministicClassifier
+    from customs_ai.classification.enums import DocumentType
+
+    repo, item, _ = pdf_source([
+        f"{road_heading}\nBILL OF LADING\nB/L NO: 000001\n"
+        "SHIPPER: Synthetic\nGROSS WEIGHT: 113.00"
+    ])
+    parsed = DocumentParsingService(repo).parse_document_readonly(item.document_id)
+    classification = DeterministicClassifier(load_classification_config()).classify(parsed)
+    outcome = build_transport_extraction_service(repo).extract_transport_document(item.document_id)
+
+    # The fixture intentionally starts with legacy metadata saying B/L.
+    assert not outcome.persisted
+    assert outcome.result.status == ExtractionStatus.NEEDS_REVIEW
+    assert any(issue.code == "TRANSPORT_KIND_NOT_AUTHORIZED" for issue in outcome.result.issues)
+    assert DocumentExtractionRepository().list_history(item.document_id) == []
+    assert classification.document_type == DocumentType.UNKNOWN
+
+
+@pytest.mark.parametrize("title", ["RAIL CONSIGNMENT NOTE", "MULTIMODAL TRANSPORT DOCUMENT"])
+def test_other_transport_mode_with_bill_heading_is_not_authorized(title):
+    from customs_ai.application.composition import build_classification_service
+    from customs_ai.classification.enums import DocumentType
+
+    repo, item, _ = pdf_source([
+        f"{title}\nBILL OF LADING\nB/L NO: 000001\nSHIPPER: Synthetic\nGROSS WEIGHT: 113.00"
+    ])
+    outcome = build_transport_extraction_service(repo).extract_transport_document(item.document_id)
+    assert not outcome.persisted
+    assert any(issue.code == "TRANSPORT_KIND_NOT_AUTHORIZED" for issue in outcome.result.issues)
+    assert build_classification_service(repo).classify_document(item.document_id).document_type == DocumentType.UNKNOWN
+
+
+def test_real_bill_still_extracts_when_description_mentions_a_truck():
+    repo, item, _ = pdf_source([
+        "BILL OF LADING\nB/L NO: 000001\nSHIPPER: Synthetic\n"
+        "DESCRIPTION OF GOODS: TRUCK SPARE PARTS\nREMARKS: Retain TRUCK WAYBILL NO: QA-RELATED"
+    ])
+    outcome = build_transport_extraction_service(repo).extract_transport_document(item.document_id)
+    assert outcome.persisted and outcome.result.status == ExtractionStatus.EXTRACTED
+
+
 def test_unusable_pdf_is_reviewable_without_fabricated_values():
     repo, item, _ = pdf_source([""])
     outcome = build_transport_extraction_service(repo).extract_transport_document(item.document_id)

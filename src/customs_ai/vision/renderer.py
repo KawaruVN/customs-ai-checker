@@ -11,7 +11,7 @@ class PdfRenderer:
         self.config = config or settings.vision
         self.scale = self.config.render_dpi / 72.0
 
-    def render_page(self, pdf_path: Path, page_index_zero_based: int) -> Image.Image:
+    def render_page(self, pdf_path: Path | bytes, page_index_zero_based: int) -> Image.Image:
         try:
             import pypdfium2 as pdfium
         except ImportError as exc:  # pragma: no cover - installation guard
@@ -20,7 +20,7 @@ class PdfRenderer:
         pdf = None
         page = None
         try:
-            pdf = pdfium.PdfDocument(str(pdf_path))
+            pdf = pdfium.PdfDocument(str(pdf_path) if isinstance(pdf_path, Path) else pdf_path)
             page = pdf[page_index_zero_based]
             width, height = page.get_size()
             scaled_w = max(1, int(width * self.scale))

@@ -31,6 +31,19 @@ VALID_MIME_ALIASES = {
 }
 
 GENERIC_MIME_TYPES = {"application/octet-stream"}
+_OOXML_MAX_ENTRIES = 10_000
+_OOXML_MAX_EXPANDED_BYTES = 256 * 1024 * 1024
+
+
+def bounded_ooxml_names(file_path: Path) -> list[str]:
+    with zipfile.ZipFile(file_path, "r") as archive:
+        entries = archive.infolist()
+        if len(entries) > _OOXML_MAX_ENTRIES or sum(entry.file_size for entry in entries) > _OOXML_MAX_EXPANDED_BYTES:
+            raise ValueError("OOXML archive exceeds its processing budget.")
+        names = [entry.filename for entry in entries]
+        if len(names) != len(set(names)):
+            raise ValueError("OOXML archive contains duplicate entry names.")
+        return names
 
 
 def normalize_extension(filename: str) -> str:
@@ -102,9 +115,8 @@ def validate_content_signature(file_path: Path, ext: str) -> None:
         if not sample.startswith(b"PK\x03\x04"):
             raise FileInvalidContentError(f"{ext} is not a ZIP/OOXML container.")
         try:
-            with zipfile.ZipFile(file_path, "r") as archive:
-                names = archive.namelist()
-        except (zipfile.BadZipFile, OSError) as exc:
+            names = bounded_ooxml_names(file_path)
+        except (zipfile.BadZipFile, OSError, ValueError) as exc:
             raise FileInvalidContentError(
                 f"{ext} is not a valid OOXML ZIP container."
             ) from exc

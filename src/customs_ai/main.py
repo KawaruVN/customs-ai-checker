@@ -1,9 +1,11 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+import re
 
 from fastapi import FastAPI
 from fastapi import Request
 from fastapi.responses import JSONResponse
+from starlette.formparsers import MultiPartException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from urllib.parse import urlparse
 
@@ -37,6 +39,45 @@ app.include_router(routes.router)
 # V1 is a loopback/local workspace, not an unauthenticated public service.
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "[::1]", "testserver"])
 
+_UPLOAD_PATH = re.compile(r"/shipments/[^/]+/documents/?")
+_UPLOAD_ENVELOPE_BYTES = 64 * 1024
+
+
+async def _bounded_upload(request, call_next):
+    limit = settings.max_upload_size_mb * 1024 * 1024 + _UPLOAD_ENVELOPE_BYTES
+
+    def too_large():
+        return JSONResponse({"detail": {"code": "FILE_TOO_LARGE",
+            "message": "Upload request exceeds the configured file and envelope limit."}}, status_code=413)
+
+    try:
+        declared = int(request.headers.get("content-length", "0"))
+    except ValueError:
+        declared = -1
+    if declared < 0:
+        return JSONResponse({"detail": "Invalid request length."}, status_code=400)
+    if declared > limit:
+        return too_large()
+
+    original_receive = request.receive
+    seen = 0
+    exceeded = False
+
+    async def receive():
+        nonlocal seen, exceeded
+        message = await original_receive()
+        if message["type"] == "http.request":
+            seen += len(message.get("body", b""))
+            if seen > limit:
+                exceeded = True
+                # The multipart parser closes any file it was spooling on this exception.
+                raise MultiPartException("Upload request exceeded the byte limit.")
+        return message
+
+    request._receive = receive
+    response = await call_next(request)
+    return too_large() if exceeded else response
+
 
 @app.middleware("http")
 async def local_write_boundary(request: Request, call_next):
@@ -64,4 +105,6 @@ async def local_write_boundary(request: Request, call_next):
                     return JSONResponse({"detail": "Structured request exceeds 10 MB."}, status_code=413)
                 body.extend(chunk)
             request._body = bytes(body)
+        elif request.method == "POST" and _UPLOAD_PATH.fullmatch(request.url.path):
+            return await _bounded_upload(request, call_next)
     return await call_next(request)

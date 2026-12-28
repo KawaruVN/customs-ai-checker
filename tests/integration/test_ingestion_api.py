@@ -81,6 +81,37 @@ def test_oversized_file(monkeypatch):
     assert not (settings.upload_root / "SHP-OVER").exists()
 
 
+def test_upload_envelope_limit_is_enforced_before_storage(monkeypatch):
+    monkeypatch.setattr(settings, "max_upload_size_mb", 1)
+    payload = valid_pdf(b"A" * (1024 * 1024 + 128 * 1024))
+    with TestClient(app) as client:
+        response = client.post("/shipments/SHP-OVER/documents",
+                               files={"file": ("synthetic.pdf", payload, "application/pdf")})
+    assert response.status_code == 413
+    assert response.json()["detail"]["code"] == "FILE_TOO_LARGE"
+    assert not settings.upload_root.exists()
+
+
+def test_upload_envelope_limit_applies_without_content_length(monkeypatch):
+    monkeypatch.setattr(settings, "max_upload_size_mb", 1)
+    boundary = "synthetic-request"
+
+    def body():
+        yield (f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"synthetic.pdf\"\r\n"
+               "Content-Type: application/pdf\r\n\r\n").encode()
+        yield valid_pdf(b"A" * (1024 * 1024))
+        yield b"B" * (128 * 1024)
+        yield f"\r\n--{boundary}--\r\n".encode()
+
+    with TestClient(app) as client:
+        request = client.build_request("POST", "/shipments/SHP-STREAM/documents", content=body(),
+                                       headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+        assert "content-length" not in request.headers
+        response = client.send(request)
+    assert response.status_code == 413
+    assert not settings.upload_root.exists()
+
+
 def test_mime_mismatch():
     with TestClient(app) as client:
         response = client.post(

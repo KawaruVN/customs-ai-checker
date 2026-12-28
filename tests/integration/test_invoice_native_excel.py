@@ -74,6 +74,72 @@ def test_native_two_page_pdf_production_flow_bypasses_renderers_and_persists_pag
     assert (vlm.calls, ocr.calls, renderer.calls) == (0, 0, 0)
 
 
+def test_two_page_positioned_invoice_reads_all_45_rows_and_printed_totals(invoice_pipeline, tmp_path):
+    from pypdf import PdfWriter
+    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+    writer = PdfWriter()
+    columns = (40, 80, 300, 370, 435, 500, 575)
+    total = 44 * Decimal("31.2500")
+    for page_index, line_numbers in enumerate((range(1, 25), range(25, 46))):
+        page = writer.add_blank_page(width=680, height=840)
+        font = DictionaryObject({NameObject("/Type"): NameObject("/Font"),
+                                 NameObject("/Subtype"): NameObject("/Type1"),
+                                 NameObject("/BaseFont"): NameObject("/Helvetica")})
+        page[NameObject("/Resources")] = DictionaryObject({
+            NameObject("/Font"): DictionaryObject({NameObject("/F1"): writer._add_object(font)}),
+        })
+        rows = []
+        if page_index == 0:
+            rows.extend([
+                ((200, "COMMERCIAL INVOICE"),),
+                ((40, "Seller:"), (415, "Invoice No.:"), (515, "0000456")),
+                ((415, "Issue Date:"), (515, "20261029")),
+                tuple(zip(columns, ("Item", "Description of Goods", "Brand/", "Unit", "Quanity", "Unit Price", "Amount"), strict=True)),
+                ((columns[2], "Origin"), (columns[5], "USD"), (columns[6], "USD")),
+            ])
+        for n in line_numbers:
+            quantity = "0.00" if n == 1 else "2.50"
+            amount = "0.0000" if n == 1 else "31.2500"
+            rows.append(tuple(zip(columns, (f"{n:03}", f"Synthetic motor {n}", "Demo", "PCS",
+                                            quantity, "12.50", amount), strict=True)))
+            rows.append(((columns[2], "Japan" if n <= 24 else "Viet Nam"),))
+        if page_index == 1:
+            rows.append(((80, "Grand Total"), (columns[6], f"{total:,.4f}")))
+        commands = [
+            f"BT /F1 10 Tf 1 0 0 1 {x} {800 - 13 * index} Tm ({text}) Tj ET"
+            for index, row in enumerate(rows) for x, text in row
+        ]
+        stream = DecodedStreamObject()
+        stream.set_data("\n".join(commands).encode("ascii"))
+        page[NameObject("/Contents")] = writer._add_object(stream)
+    path = tmp_path / "positioned-invoice.pdf"
+    with path.open("wb") as handle:
+        writer.write(handle)
+
+    source, result = _run(invoice_pipeline, path)
+    invoice = result.invoice
+    assert result.status == ExtractionStatus.EXTRACTED, result.issues
+    assert invoice.invoice_number.normalized_value == "0000456"
+    assert invoice.invoice_date.normalized_value == date(2026, 10, 29)
+    assert invoice.invoice_date.raw_value == "20261029"
+    assert invoice.seller is None
+    assert invoice.currency.normalized_value == "USD"
+    assert invoice.total_amount.normalized_value.as_tuple() == total.as_tuple()
+    assert invoice.total_amount.page == 2
+    assert [item.item_number.normalized_value for item in invoice.items] == [f"{n:03}" for n in range(1, 46)]
+    assert invoice.items[0].quantity.normalized_value.as_tuple() == Decimal("0.00").as_tuple()
+    assert invoice.items[0].brand.normalized_value == "Demo"
+    assert invoice.items[23].origin.raw_value == "Japan"
+    assert invoice.items[24].origin.raw_value == "Viet Nam"
+    for index, item in enumerate(invoice.items):
+        for _, field in item:
+            if field:
+                assert field.source_document_id == source.document_id
+                assert field.page == (1 if index < 24 else 2)
+                assert field.sheet is field.cell is field.bounding_box is None
+
+
 @pytest.mark.parametrize("format", ["xlsx", "xls"])
 def test_excel_ingestion_classification_extraction_roundtrip_preserves_exact_values(invoice_pipeline, format):
     path = getattr(invoice_pipeline, format)()
@@ -109,6 +175,29 @@ def test_excel_ingestion_classification_extraction_roundtrip_preserves_exact_val
                 assert field.source_document_id == source.document_id
                 assert field.sheet == "Invoice Data"
                 assert field.page is None
+
+
+def test_xls_merged_title_and_hidden_formatting_only_cells_preserve_invoice(invoice_pipeline):
+    import xlwt
+
+    path = invoice_pipeline.directory / "legacy.xls"
+    book = xlwt.Workbook()
+    sheet = book.add_sheet("Invoice")
+    sheet.write_merge(0, 0, 0, 7, "COMMERCIAL INVOICE")
+    sheet.col(8).hidden = True
+    sheet.write(0, 8, None, xlwt.easyxf("font: bold on"))
+    for row, values in enumerate(invoice_pipeline.rows()[1:], start=1):
+        for column, value in enumerate(values):
+            if value is not None:
+                sheet.write(row, column, value)
+    book.save(str(path))
+
+    _, result = _run(invoice_pipeline, path)
+    assert result.status == ExtractionStatus.EXTRACTED, result.issues
+    assert result.invoice.invoice_number.raw_value == "0000456"
+    assert result.invoice.invoice_number.cell == "B2"
+    assert result.invoice.items[0].quantity.normalized_value == Decimal("0")
+    assert result.invoice.items[0].quantity.cell == "E12"
 
 
 def test_real_xlsx_table_on_later_sheet_shifted_rows_and_columns_keeps_actual_locations(invoice_pipeline):

@@ -2,6 +2,7 @@
 import re
 
 from customs_ai.classification.config import DocumentClassificationConfig
+from customs_ai.classification.document_purpose import DocumentPurpose, document_purpose, visible_text
 from customs_ai.classification.enums import ClassificationMethod, DocumentType
 from customs_ai.classification.models import (
     ClassificationEvidence,
@@ -96,6 +97,13 @@ class DeterministicClassifier:
         else:
             final_dt = DocumentType(top_dt_key)
             final_conf = round(top_score, 10)
+
+        if final_dt in {DocumentType.BILL_OF_LADING, DocumentType.AIR_WAYBILL}:
+            purpose = document_purpose(visible_text(parsed_doc))
+            # Clues remain hints when an exact heading is missing. An explicit
+            # conflicting purpose overrides even a high-scoring transport hint.
+            if purpose is not None and purpose.value != final_dt.value:
+                final_dt = DocumentType.UNKNOWN
 
         # Return evidence (Retain all evidence if UNKNOWN so humans can review conflicting clues)
         filtered_evidence = (

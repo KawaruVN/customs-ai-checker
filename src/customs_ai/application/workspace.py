@@ -7,16 +7,18 @@ from pathlib import Path
 
 from customs_ai.application.composition import build_classification_service, build_invoice_extraction_service, build_packing_extraction_service
 from customs_ai.application.parsing import DocumentParsingService
+from customs_ai.application.declaration_preview import declaration_layout
 from customs_ai.application.paths import resolve_source_path
-from customs_ai.domain.dossier import ArrivalNotice, DossierInput, DocumentMeta, InvoiceEvidence, PackingEvidence, SupportingEvidence, TransportEvidence
+from customs_ai.domain.dossier import DossierInput, DocumentMeta, InvoiceEvidence, PackingEvidence, SupportingEvidence, TransportEvidence, canonical_fields
 from customs_ai.domain.enums import ValueOrigin
 from customs_ai.domain.schema import CanonicalField
 from customs_ai.extraction.arrival import extract_arrival_notice
+from customs_ai.extraction.enums import ExtractionStatus
 from customs_ai.extraction.supporting import read_supporting_evidence
-from customs_ai.extraction.transport_safety import exact_transport_kind
-from customs_ai.extraction.workflow_evidence import explicit_bill_hierarchy, read_weight_unit
+from customs_ai.extraction.workflow_evidence import explicit_bill_hierarchy, read_transport_context, read_weight_unit
 from customs_ai.normalization.core import normalize_unit
 from customs_ai.parsers.errors import ParserError
+from customs_ai.parsers.models import ParsedWorkbook
 from customs_ai.repositories.document_extractions import DocumentExtractionRepository
 from customs_ai.repositories.source_documents import SourceDocumentRepository
 from customs_ai.repositories.workflow import WorkflowConflict, WorkflowRepository
@@ -33,6 +35,15 @@ def _file_hash(source):
     return digest.hexdigest()
 
 
+def current_co_scan(repo, source, *, fingerprint=None):
+    scan = repo.get_co_scan(source.document_id)
+    if scan is None or source.detected_document_type not in {None, "UNKNOWN", "OTHER", "CERTIFICATE_OF_ORIGIN"}:
+        return None
+    if scan.shipment_id != source.shipment_id or scan.source_hash != (fingerprint or _file_hash(source)):
+        raise WorkflowConflict("C/O scan differs from the current uploaded source.")
+    return scan
+
+
 def source_fingerprint(shipment_id):
     repo = WorkflowRepository()
     sources = SourceDocumentRepository()
@@ -42,9 +53,12 @@ def source_fingerprint(shipment_id):
         source = sources.get_by_document_id(row["document_id"])
         active = extractions.get_active(source.document_id)
         arrival = repo.get_evidence_result(source.document_id)
-        snapshot.append((source.model_dump(mode="json"), _file_hash(source),
+        fingerprint = _file_hash(source)
+        scan = current_co_scan(repo, source, fingerprint=fingerprint)
+        snapshot.append((source.model_dump(mode="json"), fingerprint,
                          active.model_dump(mode="json") if active else None,
-                         arrival.model_dump(mode="json") if arrival else None))
+                         arrival.model_dump(mode="json") if arrival else None,
+                         scan.model_dump(mode="json") if scan else None))
     # A policy/configuration change invalidates old readiness just like source edits.
     from customs_ai.rules.engine import POLICY_VERSION
     from customs_ai.rules import engine as current_rules
@@ -52,8 +66,11 @@ def source_fingerprint(shipment_id):
     package = Path(__file__).resolve().parents[1]
     policy_modules = (
         "api/routes/workspace.py", "application/workspace.py", "extraction/transport_safety.py",
+        "classification/document_purpose.py", "parsers/workbook_safety.py",
         "checks/engine.py", "rules/engine.py", "normalization/core.py", "matching/core.py", "domain/dossier.py",
         "extraction/workflow_evidence.py", "extraction/arrival.py", "extraction/supporting.py",
+        "application/co_scan.py", "extraction/co_scan.py", "repositories/workflow.py",
+        "application/transport_extraction.py", "parsers/excel.py", "application/declaration_preview.py",
     )
     policy_code = [(name, sha256((package / name).read_bytes()).hexdigest()) for name in policy_modules]
     policy = {"version": POLICY_VERSION, "checker_version": current_checker.POLICY_VERSION, "code": policy_code,
@@ -82,6 +99,18 @@ def _field_map(value, prefix=""):
     return result
 
 
+def _requires_review(result):
+    return result.status != ExtractionStatus.EXTRACTED or any(issue.is_review_required for issue in result.issues)
+
+
+def _uses_xls_formula(document, observed):
+    if not isinstance(document, ParsedWorkbook) or document.file_type != "xls":
+        return False
+    formula_cells = {(sheet.name, cell.coordinate) for sheet in document.sheets for cell in sheet.cells if cell.is_formula}
+    return bool(formula_cells) and any(field.origin == ValueOrigin.EXTRACTED and
+                                      (field.sheet, field.cell) in formula_cells for field in canonical_fields(observed))
+
+
 def verify_dossier_sources(shipment_id, dossier, *, project_originals=False):
     """Compare a draft against stored evidence. Check execution sees original facts only."""
     if dossier.scope != shipment_id:
@@ -105,13 +134,20 @@ def verify_dossier_sources(shipment_id, dossier, *, project_originals=False):
         source = source_repo.get_by_document_id(item.meta.document_id)
         if source is None or source.shipment_id != shipment_id:
             raise ValueError("Dossier evidence must belong to an uploaded document in this shipment.")
-        if item.meta.source_hash != _file_hash(source):
+        fingerprint = _file_hash(source)
+        if item.meta.source_hash != fingerprint:
             raise WorkflowConflict("Evidence fingerprint differs from uploaded source.")
         if isinstance(item, SupportingEvidence):
-            if source.detected_document_type not in {"CERTIFICATE_OF_ORIGIN", "OTHER", "UNKNOWN"}:
+            scan = current_co_scan(workflow, source, fingerprint=fingerprint)
+            if scan is not None and scan.evidence is not None:
+                if extraction_repo.get_active(source.document_id) or workflow.get_evidence_result(source.document_id):
+                    raise WorkflowConflict("C/O scan conflicts with another current evidence role.")
+                grounded = scan.evidence
+            elif source.detected_document_type in {"CERTIFICATE_OF_ORIGIN", "OTHER", "UNKNOWN"}:
+                parsed = _read_current_source(parser, source.document_id)
+                grounded = read_supporting_evidence(parsed, source_hash=fingerprint, shipment_id=shipment_id)
+            else:
                 raise ValueError("Conditional evidence cannot override the current source role.")
-            parsed = _read_current_source(parser, source.document_id)
-            grounded = read_supporting_evidence(parsed, source_hash=source.file_hash, shipment_id=shipment_id)
             if (grounded is None or item.kind != grounded.kind or item.meta.extraction_id != grounded.meta.extraction_id
                     or item.references != grounded.references):
                 raise ValueError("Conditional document kind and reference must match physical source evidence.")
@@ -126,21 +162,26 @@ def verify_dossier_sources(shipment_id, dossier, *, project_originals=False):
                 raise WorkflowConflict("Current source classification is incompatible with this dossier role or mode.")
             if active is None or item.meta.extraction_id != active.extraction_id or not hasattr(active.result, attribute):
                 raise WorkflowConflict("Extraction changed; reload current evidence.")
+            if active.source_file_hash != fingerprint:
+                raise WorkflowConflict("Extraction source changed; reprocess the current document.")
+            item.meta.requires_review = item.meta.requires_review or _requires_review(active.result)
+            supplied = getattr(item, attribute)
+            original = getattr(active.result, attribute)
+            parsed = None
+            if source.file_type == "xls" or attribute in {"transport_document", "packing_list"}:
+                parsed = _read_current_source(parser, source.document_id)
+                item.meta.requires_review = item.meta.requires_review or _uses_xls_formula(parsed, original)
             if attribute == "transport_document":
                 # The v3 discriminator covers both kinds. A later metadata change
                 # must not relabel a historical B/L extraction as AWB or vice versa.
-                parsed = _read_current_source(parser, source.document_id)
-                kind = exact_transport_kind(parsed)
-                if kind is None or kind.value != expected_kind:
+                kind, hierarchy, observed_unit = read_transport_context(parsed, active.result, expected_kind)
+                if kind != expected_kind:
                     raise WorkflowConflict("Original transport content does not establish the required document kind.")
-                if explicit_bill_hierarchy(parsed):
+                if hierarchy:
                     raise WorkflowConflict("Explicit master or house transport scope requires a supported lot mapping.")
-            supplied = getattr(item, attribute)
-            original = getattr(active.result, attribute)
             if isinstance(item, (PackingEvidence, TransportEvidence)):
                 if attribute == "packing_list":
-                    parsed = _read_current_source(parser, source.document_id)
-                observed_unit = read_weight_unit(parsed, original.gross_weight)
+                    observed_unit = read_weight_unit(parsed, original.gross_weight)
                 if item.weight_unit is not None:
                     unit = item.weight_unit
                     if unit != observed_unit and not (
@@ -153,12 +194,14 @@ def verify_dossier_sources(shipment_id, dossier, *, project_originals=False):
                         raise ValueError("Weight unit must match an unambiguous label on the original source.")
                 item.weight_unit = observed_unit
         else:
-            original_data = workflow.get_evidence(source.document_id)
-            if not original_data or item.mode != dossier.mode:
+            arrival = workflow.get_evidence_result(source.document_id)
+            if arrival is None or item.mode != dossier.mode:
                 raise ValueError("Arrival Notice kind must be established from the uploaded source before manual review.")
-            original = ArrivalNotice.model_validate(original_data)
-            if item.mode != original.mode or item.meta.extraction_id != original.meta.extraction_id:
+            original = arrival.arrival_notice
+            if (item.mode != original.mode or item.meta.extraction_id != original.meta.extraction_id
+                    or original.meta.source_hash != fingerprint):
                 raise WorkflowConflict("Arrival extraction changed; reload current evidence.")
+            item.meta.requires_review = item.meta.requires_review or original.meta.requires_review or _requires_review(arrival)
             if explicit_bill_hierarchy(_read_current_source(parser, source.document_id)):
                 raise WorkflowConflict("Explicit master or house Arrival Notice scope requires a supported lot mapping.")
             supplied = item
@@ -201,15 +244,22 @@ def draft_candidate(shipment_id):
     shipment = repo.get(shipment_id)
     result = DossierInput(mode=shipment["mode"], scope=shipment_id)
     extractions = DocumentExtractionRepository()
-    parser = DocumentParsingService(SourceDocumentRepository())
+    sources = SourceDocumentRepository()
+    parser = DocumentParsingService(sources)
     for row in repo.documents(shipment_id):
         active = extractions.get_active(row["document_id"])
         meta = DocumentMeta(document_id=row["document_id"], source_hash=row["file_hash"],
                             extraction_id=active.extraction_id if active else None,
-                            shipment_scope=shipment_id, requires_review=bool(active and active.status.value != "EXTRACTED"))
+                            shipment_scope=shipment_id, requires_review=bool(active and _requires_review(active.result)))
         if active:
             payload = active.result
             if hasattr(payload, "invoice"):
+                if row["file_type"] == "xls":
+                    try:
+                        parsed = parser.parse_document_readonly(row["document_id"])
+                        meta.requires_review = meta.requires_review or _uses_xls_formula(parsed, payload.invoice)
+                    except (ParserError, ValueError):
+                        meta.requires_review = True
                 result.invoices.append(InvoiceEvidence(meta=meta, invoice=payload.invoice))
             elif hasattr(payload, "packing_list") or hasattr(payload, "transport_document"):
                 is_packing = hasattr(payload, "packing_list")
@@ -217,22 +267,38 @@ def draft_candidate(shipment_id):
                 unit = None
                 try:
                     parsed = parser.parse_document_readonly(row["document_id"])
-                    unit = read_weight_unit(parsed, document.gross_weight)
-                    if not is_packing and (hierarchy := explicit_bill_hierarchy(parsed)):
-                        meta.hierarchy, meta.requires_review = hierarchy, True
+                    meta.requires_review = meta.requires_review or _uses_xls_formula(parsed, document)
+                    if is_packing:
+                        unit = read_weight_unit(parsed, document.gross_weight)
+                    else:
+                        expected = "BILL_OF_LADING" if shipment["mode"] == "SEA" else "AIR_WAYBILL"
+                        kind, hierarchy, unit = read_transport_context(parsed, payload, expected)
+                        if kind != expected or row["detected_document_type"] != expected:
+                            meta.requires_review = True
+                        if hierarchy:
+                            meta.hierarchy, meta.requires_review = hierarchy, True
                 except (ParserError, ValueError):
                     meta.requires_review = True
                 if is_packing:
                     result.packing_lists.append(PackingEvidence(meta=meta, packing_list=payload.packing_list, weight_unit=unit))
                 else:
                     result.transports.append(TransportEvidence(meta=meta, transport_document=payload.transport_document, weight_unit=unit))
-        arrival = repo.get_evidence(row["document_id"])
+        arrival = repo.get_evidence_result(row["document_id"])
         if arrival:
-            result.arrival_notices.append(ArrivalNotice.model_validate(arrival))
-        elif not active and row["detected_document_type"] in {"CERTIFICATE_OF_ORIGIN", "OTHER", "UNKNOWN"}:
+            notice = arrival.arrival_notice
+            notice.meta.requires_review = notice.meta.requires_review or _requires_review(arrival)
+            result.arrival_notices.append(notice)
+        elif not active:
             try:
-                parsed = parser.parse_document_readonly(row["document_id"])
-                supporting = read_supporting_evidence(parsed, source_hash=row["file_hash"], shipment_id=shipment_id)
+                source = sources.get_by_document_id(row["document_id"])
+                scan = current_co_scan(repo, source)
+                if scan is not None and scan.evidence is not None:
+                    supporting = scan.evidence
+                elif row["detected_document_type"] in {"CERTIFICATE_OF_ORIGIN", "OTHER", "UNKNOWN"}:
+                    parsed = parser.parse_document_readonly(row["document_id"])
+                    supporting = read_supporting_evidence(parsed, source_hash=row["file_hash"], shipment_id=shipment_id)
+                else:
+                    supporting = None
                 if supporting:
                     result.supporting_documents.append(supporting)
             except (ParserError, ValueError):
@@ -251,7 +317,16 @@ def process_documents(shipment_id):
         try:
             source = sources.get_by_document_id(doc_id)
             fingerprint = _file_hash(source)
+            scan = current_co_scan(repo, source, fingerprint=fingerprint)
+            if scan is not None and scan.evidence is not None:
+                outcomes.append({"document_id": doc_id, "kind": "CERTIFICATE_OF_ORIGIN", "status": scan.status.value,
+                                 "issues": [{"code": code} for code in scan.issues]})
+                continue
             parsed = parser.parse_document_readonly(doc_id)
+            if layout := declaration_layout(parsed):
+                outcomes.append({"document_id": doc_id, "kind": layout, "status": "NEEDS_REVIEW",
+                                 "code": "CONFIRM_DECLARATION_PREVIEW"})
+                continue
             arrival = extract_arrival_notice(parsed, mode=shipment["mode"],
                 meta=DocumentMeta(document_id=doc_id, source_hash=fingerprint, shipment_scope=shipment_id))
             codes = {issue.code for issue in arrival.issues}

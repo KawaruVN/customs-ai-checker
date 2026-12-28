@@ -19,12 +19,14 @@ from customs_ai.domain.schema import Invoice
 from customs_ai.extraction.config import APPROVED_HEADER_PATHS
 from customs_ai.extraction.enums import ExtractionStatus
 from customs_ai.extraction.headers import DeterministicInvoiceHeaderExtractor
+from customs_ai.extraction.invoice_pdf import extract_native_invoice_table
 from customs_ai.extraction.items import DeterministicInvoiceItemExtractor
 from customs_ai.extraction.models import ExtractionIssue, InvoiceHeaderExtractionResult, InvoiceItemExtractionResult
 from customs_ai.extraction.semantic import SemanticInvoiceProvider, merge_semantic
 from customs_ai.ingestion.enums import ProcessingStatus
 from customs_ai.ingestion.models import SourceDocument
 from customs_ai.parsers.models import ParsedPdfDocument, ParsedWorkbook
+from customs_ai.parsers.pdf import read_native_layout
 from customs_ai.repositories.document_extractions import DocumentExtractionRepository, ExtractionConflictError
 from customs_ai.repositories.extraction_models import ExtractionAttempt, ExtractionReplacement, deserialize_result, serialize_result
 from customs_ai.repositories.source_documents import SourceDocumentRepository
@@ -180,12 +182,29 @@ class InvoiceExtractionService:
         except Exception:
             return None
 
-    def _assemble(self, document) -> InvoiceHeaderExtractionResult:
+    @staticmethod
+    def _native_layout(document, source: SourceDocument) -> tuple[str, ...] | None:
+        if not isinstance(document, ParsedPdfDocument):
+            return None
+        with resolve_source_path(source.stored_path).open("rb") as stream:
+            data = stream.read(source.file_size + 1)
+        if len(data) != source.file_size or sha256(data).hexdigest() != source.file_hash:
+            return None
+        return read_native_layout(data, document.page_count)
+
+    def _assemble(self, document, native_layout: tuple[str, ...] | None = None) -> InvoiceHeaderExtractionResult:
         header_context = document
         omitted = False
+        pdf_items = None
+        layout_candidates = []
         if isinstance(document, ParsedWorkbook):
             header_context, omitted = self._visible_workbook(document)
-        output = self.headers.extract(header_context)
+        if native_layout is not None and type(self.headers) is DeterministicInvoiceHeaderExtractor:
+            pdf_items, layout_candidates = extract_native_invoice_table(
+                document.document_id, native_layout, self.headers.config,
+            )
+        output = (self.headers.extract(header_context, native_layout_candidates=tuple(layout_candidates))
+                  if layout_candidates else self.headers.extract(header_context))
         headers = deserialize_result(serialize_result(output))
         if not isinstance(headers, InvoiceHeaderExtractionResult):
             raise ValueError("Invalid header extraction contract")
@@ -204,6 +223,11 @@ class InvoiceExtractionService:
             statuses.append(item_result.status)
             if omitted:
                 issues.append(_issue("HIDDEN_INVOICE_CONTENT", "Hidden workbook content was excluded from header interpretation."))
+        elif pdf_items is not None:
+            data["invoice"]["items"] = [item.model_dump(mode="python") for item in pdf_items.items]
+            issues.extend(pdf_items.issues)
+            candidates.extend(pdf_items.candidates)
+            statuses.append(pdf_items.status)
         else:
             issues.append(_issue("PDF_ITEMS_UNSUPPORTED", "PDF item tables require independent extraction or human review."))
         if not data["invoice"]["items"] and isinstance(document, ParsedWorkbook):
@@ -280,7 +304,7 @@ class InvoiceExtractionService:
                     or not any(e.target_document_type == DocumentType.COMMERCIAL_INVOICE for e in classification.evidence)
                 ):
                     return refuse("CLASSIFICATION_EVIDENCE_MISMATCH", "Current source content does not safely establish a Commercial Invoice.")
-                result = self._assemble(document)
+                result = self._assemble(document, self._native_layout(document, source))
                 if self.semantic is not None and result.status != ExtractionStatus.FAILED and any(
                     _value(result.invoice, path) is None for path in APPROVED_HEADER_PATHS
                 ):

@@ -295,6 +295,189 @@ def test_conditional_reference_links_to_real_uploaded_file(client, kind, title, 
     assert workspace.save(client, shipment, draft, version=2).status_code == 422
 
 
+@pytest.mark.parametrize("form,expected_references", [("FORM E", ["00057/AB"]), ("FORM D", [])])
+def test_co_reference_no_is_scoped_to_form_e(client, form, expected_references):
+    shipment, base, dossier, _ = native_dossier(client, supporting=[
+        "CERTIFICATE OF ORIGIN", form, "Reference No.: 00057/AB",
+    ])
+    record, = dossier.supporting_documents
+    assert [reference.normalized_value for reference in record.references] == expected_references
+    assert record.meta.requires_review is (not expected_references)
+    if expected_references:
+        assert record.references[0].page == 1
+        assert record.references[0].source_document_id == record.meta.document_id
+        endpoint = base + f"/documents/{record.meta.document_id}/evidence"
+        assert client.get(endpoint).json()["supporting"]["references"][0]["normalized_value"] == "00057/AB"
+        assert workspace.save(client, shipment, dossier.model_dump(mode="json")).status_code == 200
+
+
+def test_vietnamese_declaration_permit_fields_do_not_establish_a_standalone_permit(client):
+    shipment = workspace.create(client)
+    base = f"/v1/shipments/{shipment}"
+    workbook = Workbook()
+    workbook.active.append(["Tờ khai hàng hóa nhập khẩu (thông báo kết quả phân luồng)"])
+    workbook.active.append(["Giấy phép nhập khẩu"])
+    workbook.active.append(["PERMIT NO", "00057/AB"])
+    buffer = BytesIO()
+    workbook.save(buffer)
+    response = client.post(f"/shipments/{shipment}/documents", files={
+        "file": ("synthetic.xlsx", buffer.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+    })
+    assert response.status_code == 201
+    document_id = response.json()["document_id"]
+    processed = client.post(base + "/process").json()
+    outcome, = processed["outcomes"]
+    assert outcome["status"] == "NEEDS_REVIEW"
+    assert outcome["kind"] != "PERMIT"
+    assert processed["candidate"]["supporting_documents"] == []
+    assert client.get(base + f"/documents/{document_id}/evidence").json()["supporting"] is None
+
+
+def test_arrival_review_required_by_stored_result_blocks_readiness(client, monkeypatch):
+    upload = workspace.upload
+
+    def upload_with_ambiguous_arrival_weight(client, shipment, lines, filename):
+        if filename == "an.pdf":
+            lines = [*lines, "GROSS WEIGHT / CHARGEABLE WEIGHT: 113 / 120"]
+        return upload(client, shipment, lines, filename)
+
+    monkeypatch.setattr(workspace, "upload", upload_with_ambiguous_arrival_weight)
+    shipment, base, dossier, _ = native_dossier(client)
+    notice = dossier.arrival_notices[0]
+    extracted = client.get(f"{base}/documents/{notice.meta.document_id}/evidence").json()["arrival"]
+    assert extracted["status"] == "NEEDS_REVIEW"
+    assert any(issue["code"] == "AMBIGUOUS_ARRIVAL_VALUE" for issue in extracted["issues"])
+    assert not notice.meta.requires_review  # The fixture represents a draft with a cleared client flag.
+    saved = workspace.save(client, shipment, dossier.model_dump(mode="json"))
+    assert saved.status_code == 200
+    assert saved.json()["dossier"]["arrival_notices"][0]["meta"]["requires_review"] is True
+    assert client.post(base + "/checks").json()["report"]["readiness"] == "BLOCK"
+
+
+@pytest.mark.parametrize("family", ["invoices", "packing_lists", "transports"])
+def test_active_review_status_cannot_be_cleared_by_draft(client, family):
+    from customs_ai.repositories.extraction_models import ExtractionReplacement
+
+    shipment, dossier = seed(client)
+    record = getattr(dossier, family)[0]
+    stored = SourceDocumentRepository().get_by_document_id(record.meta.document_id)
+    repository = DocumentExtractionRepository()
+    active = repository.get_active(stored.document_id)
+    review = active.result.model_copy(update={"status": ExtractionStatus.NEEDS_REVIEW})
+    replacement = repository.replace_active(ExtractionReplacement(
+        document_id=stored.document_id, source_file_hash=stored.file_hash,
+        expected_processing_status=stored.processing_status, expected_active_extraction_id=active.extraction_id,
+        result=review,
+    ))
+    record.meta.extraction_id = replacement.extraction_id
+    record.meta.requires_review = False
+    saved = workspace.save(client, shipment, dossier.model_dump(mode="json"))
+    assert saved.status_code == 200
+    assert saved.json()["dossier"][family][0]["meta"]["requires_review"] is True
+    assert client.post(f"/v1/shipments/{shipment}/checks").json()["report"]["readiness"] == "BLOCK"
+
+
+def test_legacy_extracted_xls_formula_cache_is_review_required(client, monkeypatch):
+    from struct import pack
+    import xlwt
+    from customs_ai.domain.schema import CanonicalField, Invoice
+
+    legacy_formula = xlwt.BIFFRecords.FormulaRecord
+
+    class ExistingCache(legacy_formula):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._rec_data = self._rec_data[:6] + pack("<d", 10.0) + self._rec_data[14:]
+
+    monkeypatch.setattr(xlwt.BIFFRecords, "FormulaRecord", ExistingCache)
+    book = xlwt.Workbook()
+    sheet = book.add_sheet("Invoice")
+    sheet.write(0, 0, "COMMERCIAL INVOICE")
+    sheet.write(1, 0, "TOTAL AMOUNT")
+    sheet.write(1, 1, xlwt.Formula("5+5"))
+    buffer = BytesIO()
+    book.save(buffer)
+    shipment = workspace.create(client)
+    response = client.post(f"/shipments/{shipment}/documents",
+                           files={"file": ("cached.xls", buffer.getvalue(), "application/vnd.ms-excel")})
+    assert response.status_code == 201
+    document_id = response.json()["document_id"]
+    sources = SourceDocumentRepository()
+    sources.update_classification_metadata(document_id, "COMMERCIAL_INVOICE", 0.95, ProcessingStatus.CLASSIFIED)
+    source = sources.get_by_document_id(document_id)
+    old_value = CanonicalField[checking.Decimal](
+        origin=ValueOrigin.EXTRACTED, normalized_value=checking.Decimal("10.0"),
+        raw_value="10.0", sheet="Invoice", cell="B2", source_document_id=document_id,
+    )
+    DocumentExtractionRepository().save_attempt(ExtractionAttempt(
+        document_id=document_id, source_file_hash=source.file_hash, expected_processing_status=source.processing_status,
+        result=InvoiceHeaderExtractionResult(invoice=Invoice(total_amount=old_value), status=ExtractionStatus.EXTRACTED),
+    ))
+    candidate = workspace.candidate(client, shipment)
+    assert candidate["invoices"][0]["meta"]["requires_review"] is True
+    candidate["invoices"][0]["meta"]["requires_review"] = False
+    saved = workspace.save(client, shipment, candidate)
+    assert saved.status_code == 200
+    assert saved.json()["dossier"]["invoices"][0]["meta"]["requires_review"] is True
+
+
+@pytest.mark.parametrize("cross_verified", [True, False])
+def test_scanned_awb_uses_only_cross_verified_persisted_source_context(client, monkeypatch, cross_verified):
+    from PIL import Image, ImageDraw
+    from customs_ai.application import composition
+    from customs_ai.vision import factory
+    from customs_ai.vision.enums import TextResolutionSource, VerificationLevel
+    from customs_ai.vision.models import ResolvedPdfDocument, ResolvedPdfPage
+
+    upload = workspace.upload
+    scanned = {}
+
+    def upload_scan(client, shipment, lines, filename):
+        if filename != "transport.pdf":
+            return upload(client, shipment, lines, filename)
+        buffer = BytesIO()
+        with Image.new("RGB", (700, 900), "white") as page:
+            ImageDraw.Draw(page).multiline_text((40, 40), "\n".join(lines), fill="black")
+            page.save(buffer, "PDF")
+        pdf = buffer.getvalue()
+        response = client.post(f"/shipments/{shipment}/documents",
+                               files={"file": (filename, pdf, "application/pdf")})
+        assert response.status_code == 201
+        document_id = response.json()["document_id"]
+        scanned[document_id] = "\n".join(lines)
+        return document_id, pdf
+
+    class VerifiedOcr:
+        def resolve_document(self, document_id, parsed):
+            if document_id not in scanned:
+                return parsed
+            source = TextResolutionSource.CROSS_VERIFIED_VISUAL if cross_verified else TextResolutionSource.OCR_LOCAL
+            level = VerificationLevel.CROSS_VERIFIED if cross_verified else VerificationLevel.SINGLE_PROVIDER
+            page = ResolvedPdfPage(page=1, text=scanned[document_id], confidence=0.99, agreement_score=1.0,
+                                   source=source, verification_level=level, requires_review=False)
+            return ResolvedPdfDocument(document_id=document_id, page_count=1, visual_pages=[1],
+                                       pages=[page], requires_review=False)
+
+    monkeypatch.setattr(workspace, "upload", upload_scan)
+    monkeypatch.setattr(factory, "vision_service_factory", lambda repository: VerifiedOcr())
+    monkeypatch.setattr(composition, "vision_service_factory", factory.vision_service_factory)
+    shipment, base, dossier, _ = native_dossier(client)
+
+    def no_rerun(repository):
+        raise AssertionError("Dossier review should not restart OCR.")
+
+    monkeypatch.setattr(factory, "vision_service_factory", no_rerun)
+    tracked_bill = dossier.transports[0]
+    assert not getattr(tracked_bill, "weight_unit") or tracked_bill.weight_unit.page == 1
+    saved = workspace.save(client, shipment, dossier.model_dump(mode="json"))
+    if cross_verified:
+        assert saved.status_code == 200, saved.text
+        assert saved.json()["dossier"]["transports"][0]["weight_unit"]["normalized_value"] == "KG"
+        assert client.post(base + "/checks").json()["report"]["readiness"] == "READY"
+    else:
+        assert saved.status_code == 409
+
+
 def test_native_packing_totals_conflict_keeps_both_original_values_and_blocks(client):
     shipment, base, dossier, _ = native_dossier(client, packing_pieces="7", packing_gross="999")
     assert workspace.save(client, shipment, dossier.model_dump(mode="json")).status_code == 200
@@ -485,6 +668,16 @@ def test_relabeling_old_transport_metadata_cannot_establish_air_waybill_evidence
     response = workspace.save(client, shipment, dossier.model_dump(mode="json"))
     assert response.status_code == 409, response.text
     assert "Original transport content" in response.json()["detail"]
+
+
+def test_legacy_active_truck_waybill_requires_review_and_keeps_history(client):
+    shipment, dossier = seed(client, mode="SEA", transport_title="TRUCK WAYBILL NO: QA-ROAD-1")
+    storage = DocumentExtractionRepository()
+    historic = storage.get_active("BILL")
+    projected, = workspace.candidate(client, shipment)["transports"]
+    assert projected["meta"]["requires_review"] is True
+    assert workspace.save(client, shipment, dossier.model_dump(mode="json")).status_code == 409
+    assert storage.get_active("BILL") == historic
 
 
 def exception_request(client):

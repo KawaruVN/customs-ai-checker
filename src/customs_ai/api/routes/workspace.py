@@ -25,6 +25,11 @@ class ShipmentCreate(BaseModel):
     mode: Literal["SEA", "AIR"]
 
 
+class DeclarationPreview(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    document_ids: list[str] = Field(min_length=1, max_length=2)
+
+
 class DraftSave(BaseModel):
     model_config = ConfigDict(extra="forbid")
     expected_version: int = Field(ge=0)
@@ -130,7 +135,7 @@ def get_documents(shipment_id: str):
 def document_evidence(shipment_id: str, document_id: str):
     def operation():
         from customs_ai.application.parsing import DocumentParsingService
-        from customs_ai.application.workspace import _file_hash
+        from customs_ai.application.workspace import _file_hash, current_co_scan
         from customs_ai.extraction.supporting import read_supporting_evidence
         from customs_ai.parsers.errors import ParserError
         from customs_ai.repositories.document_extractions import DocumentExtractionRepository
@@ -138,18 +143,64 @@ def document_evidence(shipment_id: str, document_id: str):
         source = SourceDocumentRepository().get_by_document_id(document_id)
         if source is None or source.shipment_id != shipment_id:
             raise LookupError()
-        arrival = WorkflowRepository().get_evidence_result(document_id)
+        workflow = WorkflowRepository()
+        arrival = workflow.get_evidence_result(document_id)
         active = DocumentExtractionRepository().get_active(document_id)
         supporting = None
+        scan = None
         if arrival is None and active is None:
             try:
-                parsed = DocumentParsingService(SourceDocumentRepository()).parse_document_readonly(document_id)
-                supporting = read_supporting_evidence(parsed, source_hash=_file_hash(source), shipment_id=shipment_id)
+                scan = current_co_scan(workflow, source)
+                if scan is not None and scan.evidence is not None:
+                    supporting = scan.evidence
+                else:
+                    parsed = DocumentParsingService(SourceDocumentRepository()).parse_document_readonly(document_id)
+                    supporting = read_supporting_evidence(parsed, source_hash=_file_hash(source), shipment_id=shipment_id)
             except ParserError:
                 pass
         return {"document_id": document_id, "arrival": arrival.model_dump(mode="json") if arrival else None,
                 "extraction": active.model_dump(mode="json") if active else None,
-                "supporting": supporting.model_dump(mode="json") if supporting else None}
+                "supporting": supporting.model_dump(mode="json") if supporting else None,
+                "co_scan": scan.model_dump(mode="json") if scan else None}
+    return _call(operation)
+
+
+@router.post("/v1/shipments/{shipment_id}/documents/{document_id}/co-scan")
+def scan_co(shipment_id: str, document_id: str):
+    from customs_ai.application.co_scan import read_scanned_co
+
+    return _call(lambda: read_scanned_co(shipment_id, document_id))
+
+
+@router.post("/v1/shipments/{shipment_id}/declaration-preview")
+def declaration_preview(shipment_id: str, body: DeclarationPreview):
+    def operation():
+        from customs_ai.application.declaration_preview import preview_declaration
+        from customs_ai.application.parsing import DocumentParsingService
+        from customs_ai.application.workspace import _file_hash
+        from customs_ai.parsers.errors import ParserError
+        from customs_ai.repositories.source_documents import SourceDocumentRepository
+
+        repo = SourceDocumentRepository()
+        parser = DocumentParsingService(repo)
+        documents = []
+        if len(set(body.document_ids)) != len(body.document_ids):
+            raise HTTPException(422, "Chọn mỗi tệp một lần.")
+        try:
+            for doc_id in body.document_ids:
+                source = repo.get_by_document_id(doc_id)
+                if source is None or source.shipment_id != shipment_id:
+                    raise LookupError()
+                if source.file_type not in {"xls", "xlsx"}:
+                    raise ValueError()
+                _file_hash(source)
+                documents.append(parser.parse_document_readonly(doc_id))
+                _file_hash(source)
+            return JSONResponse(preview_declaration(documents), headers={"Cache-Control": "no-store"})
+        except WorkflowConflict:
+            raise
+        except (ParserError, ValueError):
+            raise HTTPException(422, "Kiểm tra mẫu bảng kê và tờ khai, số dòng, ô thiếu, ẩn hoặc chứa công thức.") from None
     return _call(operation)
 
 
@@ -196,13 +247,15 @@ def history(shipment_id: str):
 
 
 @router.post("/v1/shipments/{shipment_id}/checks")
-def check(shipment_id: str):
+def check(shipment_id: str, expected_version: int | None = None):
     def operation():
         from customs_ai.checks.engine import run_checks
         repo = WorkflowRepository()
         draft = repo.get_draft(shipment_id)
         if not draft:
             raise WorkflowConflict("Save a declaration dossier before checking.")
+        if expected_version is not None and draft["version"] != expected_version:
+            raise WorkflowConflict("Bản nháp đã thay đổi. Hãy đọc lại bản đã lưu.")
         dossier = DossierInput.model_validate(draft["dossier"])
         before = source_fingerprint(shipment_id)
         corrections = verify_dossier_sources(shipment_id, dossier, project_originals=True)
@@ -284,10 +337,12 @@ def accept_exception(shipment_id: str, body: ExceptionAccept, authorization: str
 
 
 @router.get("/v1/shipments/{shipment_id}/report")
-def report(shipment_id: str, report_id: str | None = None):
+def report(shipment_id: str, report_id: str | None = None, expected_version: int | None = None):
     def operation():
         repo = WorkflowRepository()
         saved = repo.report(shipment_id, report_id)
+        if saved and expected_version is not None and saved["draft_version"] != expected_version:
+            raise WorkflowConflict("Báo cáo khác phiên bản. Đọc lại bản đã lưu và chạy kiểm tra.")
         if saved is None:
             raise LookupError()
         draft = repo.get_draft(shipment_id)
@@ -302,17 +357,17 @@ def report(shipment_id: str, report_id: str | None = None):
 
 
 @router.get("/v1/shipments/{shipment_id}/export")
-def export_report(shipment_id: str):
-    data = report(shipment_id)
+def export_report(shipment_id: str, expected_version: int | None = None):
+    data = report(shipment_id, expected_version=expected_version)
     return JSONResponse(data, headers={"Content-Disposition": 'attachment; filename="customs-check-report.json"'})
 
 
 @router.get("/v1/shipments/{shipment_id}/export.xlsx")
-def export_report_xlsx(shipment_id: str, report_id: str | None = None):
+def export_report_xlsx(shipment_id: str, report_id: str | None = None, expected_version: int | None = None):
     from customs_ai.application.report_export import build_report_xlsx
 
     def operation():
-        saved = report(shipment_id, report_id)
+        saved = report(shipment_id, report_id, expected_version)
         filenames = {row["document_id"]: row["original_filename"]
                      for row in WorkflowRepository().documents(shipment_id)}
         return Response(build_report_xlsx(saved, filenames=filenames),

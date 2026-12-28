@@ -30,6 +30,55 @@ Chạy ứng dụng theo [README](../README.md) và mở [trang làm việc](htt
    sửa và kiểm tra lại. Bấm tên tệp trong báo cáo để xem bằng chứng nguồn.
    Có thể tải báo cáo JSON hoặc Excel và xem lịch sử. Excel có các sheet Tổng
    quan, Kiểm tra và Bằng chứng. Báo cáo cũ hiển thị trạng thái hiện tại là `BLOCK`.
+   Nếu sửa bản nháp, hãy lưu trước khi kiểm tra hoặc tải báo cáo. Khi phiên bản
+   khác với bản đang xem, đọc lại bản đã lưu rồi kiểm tra lại.
+
+### Xem trước dòng hàng từ Excel tờ khai
+
+Ở bước 2, tải bảng kê Excel hoặc bản in Excel của tờ khai nhập khẩu. Ở bước 3,
+mở **Nhập dòng hàng từ Excel tờ khai** và chọn **Đối chiếu và xem trước**.
+Khi chọn cả hai tệp, ứng dụng so sánh theo STT và số dòng được in trên tờ khai.
+Kiểm tra đúng lô và phiên bản bằng chứng từ gốc. Hai bảng có cùng số dòng
+chưa đủ để xác định chúng thuộc cùng một lô.
+
+Hai mẫu hỗ trợ thử nghiệm gồm bảng kê có STT, tên hàng, mã HS, xuất xứ,
+lượng, đơn vị tính, trị giá hóa đơn, mã tiền đơn giá và bản in có nhãn
+`Tờ khai hàng hóa nhập khẩu`, số tờ khai, tổng số dòng và từng khối `<NN>`.
+Chỉ dùng một trang tính có dữ liệu hiển thị trong mỗi tệp. Bố cục khác, dòng
+thiếu, trùng, ô công thức hoặc cột ẩn có thể khiến ứng dụng từ chối nhập.
+
+Xem tên trang tính, tọa độ và nội dung gốc ở từng ô. Khi dấu phân cách trên
+bản in chưa rõ, ứng dụng chỉ đề xuất số từ ô số độc lập trong bảng kê nếu
+hai cách ghi có thể tương ứng. Hãy kiểm tra cảnh báo trước khi xác nhận.
+Xung đột sẽ chặn điền dữ liệu. Không ghi đè bản nháp đã có dòng hàng.
+
+Chỉ xác nhận dùng STT làm số dòng hóa đơn khi đã kiểm tra liên kết từng dòng.
+Nếu chưa xác định, nhập tham chiếu hóa đơn thủ công. Ghi căn cứ sử dụng tệp
+tờ khai trong phần chứng từ chưa đưa vào đối soát nguồn. Bản xem trước có thể
+mở lại từ tệp đã tải. Bản nháp chỉ lưu giá trị người dùng xác nhận dưới dạng
+`MANUAL`. Tọa độ ô nằm trong bản xem trước, không gắn vào trường nhập tay.
+Chức năng này chưa thay thế quy trình duyệt mẫu nhập chính thức của TASK-017.
+
+### C/O Form E
+
+Với C/O Form E bản scan, mở tệp PDF trong danh sách chứng từ và chọn **Đọc C/O
+scan**. Trên Windows, chức năng dùng bộ OCR tiếng Anh của Windows và RapidOCR
+cục bộ. Cài phần phụ thuộc OCR trong môi trường Python của ứng dụng bằng
+`python -m pip install -e ".[vision]"`. Chỉ số C/O trùng giữa hai bộ đọc trên
+các trang chứng nhận mới được dùng để đối chiếu. Khi hai lượt đọc toàn trang
+cho số khác nhau và định vị được đúng vùng số, ứng dụng đọc lại riêng vùng đó
+ở độ phân giải cao hơn. Giao diện giữ cả hai lần đọc theo từng trang. Nếu vẫn
+thiếu bằng chứng hoặc còn bất đồng, kết quả cần xem lại.
+Ngày cấp chỉ hiển thị là đã xác minh khi hai bộ đọc thống nhất. Khi cột bên cạnh
+làm gián đoạn thứ tự đọc, ứng dụng có thể đọc lại vùng ngày ngay trên dòng chữ ký
+của cơ quan chứng nhận trong ô 12. Hai bộ đọc phải cùng khớp với ngày đã đọc
+trên trang. Trang hướng dẫn được tách riêng khỏi các trang chứng nhận.
+
+Kết quả còn cờ xem lại ở nguồn sẽ tiếp tục chặn hồ sơ sau khi lưu. Với vận đơn
+scan, ứng dụng chỉ dùng loại vận đơn và đơn vị trọng lượng đã lưu từ bằng chứng
+OCR đối chiếu. Bản trích xuất scan cũ thiếu bằng chứng này cần trích xuất lại.
+Với tệp XLS, ô công thức có số lưu sẵn vẫn là ô công thức và cần được xem lại
+nếu liên quan đến giá trị đang dùng.
 
 Quản trị viên có thể cấu hình `CHECKER_OPERATOR_TOKENS` để yêu cầu mã người
 thao tác khi lưu bản nháp và gửi đề nghị ngoại lệ. Dùng đối tượng JSON ánh xạ
@@ -50,8 +99,14 @@ lại nguồn, bỏ đề nghị hoặc đưa vào bản trích xuất mới t�
 Bạn vẫn có thể sửa và lưu giá trị của **tờ khai** để kiểm tra lại như bình thường.
 
 Phạm vi kiểm tra dùng [chính sách nguồn nội bộ](decisions/ADR-004-arrival-declaration-source-policy.md).
-Giới hạn hiện tại gồm bảng dòng hàng từ PDF, trích xuất tờ khai PDF/OCR, gộp nhiều
-vận đơn hoặc AN cấp master/house, cộng gộp Packing List tách lô, xác quyết quan hệ
+Invoice PDF có lớp chữ có thể cung cấp dòng hàng khi bảng có đủ nhãn cột,
+dòng đánh số liên tục và tổng tiền in trên chứng từ. Giá trị từng dòng giữ trang
+nguồn. Chênh lệch giữa số lượng, đơn giá, thành tiền hoặc tổng in cần người dùng
+xem lại. Bảng không xác lập được bố cục vẫn cần kiểm tra thủ công.
+
+Giới hạn hiện tại gồm bảng dòng hàng từ Packing List PDF hoặc PDF scan, trích
+xuất tờ khai PDF/OCR, hồ sơ đường bộ, gộp nhiều vận đơn hoặc AN cấp master/house,
+cộng gộp Packing List tách lô, xác quyết quan hệ
 container–seal, thuế suất và các kịch bản cần danh mục chuyên ngành. Kiểm tra
 trọng lượng tịnh so sánh số liệu có cùng phạm vi và đơn vị giữa AN và Packing List
 khi cả hai cung cấp. Hệ thống cũng kiểm tra trọng lượng tịnh không vượt cả bì

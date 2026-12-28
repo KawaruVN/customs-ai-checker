@@ -3,11 +3,12 @@
 from hashlib import sha256
 import re
 
+from customs_ai.classification.document_purpose import visible_text
+from customs_ai.classification.text_utils import normalize_text
 from customs_ai.domain.dossier import DocumentMeta, SupportingEvidence
 from customs_ai.domain.enums import ValueOrigin
 from customs_ai.domain.schema import CanonicalField
 from customs_ai.extraction.packing_headers import DeterministicPackingHeaderExtractor
-from customs_ai.extraction.transport_safety import visible_text
 from customs_ai.parsers.models import ParsedPdfDocument
 from customs_ai.vision.evaluator import TextQualityEvaluator
 
@@ -23,16 +24,24 @@ _LABELS = {
 }
 _OTHER_TITLES = {"COMMERCIAL INVOICE", "PACKING LIST", "ARRIVAL NOTICE", "BILL OF LADING", "AIR WAYBILL",
                  "SEA WAYBILL", "CUSTOMS DECLARATION", "CARGO MANIFEST"}
+_DECLARATION_TITLE = re.compile(
+    r"(?:TỜ KHAI HẢI QUAN|TỜ KHAI HÀNG H(?:ÓA|OÁ) (?:NHẬP|XUẤT) KHẨU)(?: *\([^)]*\))?"
+)
 
 
 class _ReferenceReader(DeterministicPackingHeaderExtractor):
-    def __init__(self, kind):
+    def __init__(self, kind, form_e_pages):
         self.quality = TextQualityEvaluator()
+        self.form_e_pages = form_e_pages
         self.labels = [self._compile("references", alias) for alias in _LABELS[kind]]
+        if form_e_pages:
+            self.labels.extend(self._compile("form_e_reference", alias) for alias in ("REFERENCE NO.", "REFERENCE NO"))
         self.labels.sort(key=lambda label: len(label.alias), reverse=True)
 
     def _observe(self, path, raw, value, doc_id, observations, issues, *, page=None,
                  sheet=None, cell=None, confidence=None, blocked=False):
+        if path == "form_e_reference" and page not in self.form_e_pages:
+            return
         number = value.strip() if type(value) is str else ""
         if blocked or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,127}", number):
             observations.append(None)
@@ -44,12 +53,19 @@ class _ReferenceReader(DeterministicPackingHeaderExtractor):
 
 def read_supporting_evidence(document, *, source_hash, shipment_id):
     """A presence/reference observation only. Applicability is reviewed separately."""
-    lines = {" ".join(line.strip().upper().split()) for line in visible_text(document).splitlines()}
+    lines = {normalize_text(line).upper() for line in visible_text(document).splitlines()}
     kinds = [kind for kind, titles in _TITLES.items() if titles & lines]
-    if len(kinds) != 1 or _OTHER_TITLES & lines:
+    if (len(kinds) != 1 or _OTHER_TITLES & lines
+            or any(_DECLARATION_TITLE.fullmatch(line) for line in lines)):
         return None
     kind = kinds[0]
-    reader = _ReferenceReader(kind)
+    form_e_pages = set()
+    if kind == "CERTIFICATE_OF_ORIGIN" and isinstance(document, ParsedPdfDocument):
+        for page in document.pages:
+            headings = {normalize_text(line).upper() for line in page.text.splitlines()}
+            if "FORM E" in headings and _TITLES[kind] & headings:
+                form_e_pages.add(page.page)
+    reader = _ReferenceReader(kind, form_e_pages)
     observations, issues = [], []
     if isinstance(document, ParsedPdfDocument):
         reader._pdf(document, observations, issues)

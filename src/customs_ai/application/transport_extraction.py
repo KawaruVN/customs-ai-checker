@@ -15,6 +15,7 @@ from customs_ai.extraction.transport_headers import DeterministicTransportHeader
 from customs_ai.extraction.transport_references import DeterministicTransportReferenceExtractor
 from customs_ai.extraction.transport_models import TransportExtractionResult
 from customs_ai.extraction.transport_safety import exact_transport_kind
+from customs_ai.extraction.workflow_evidence import transport_visual_context
 from customs_ai.ingestion.enums import ProcessingStatus
 from customs_ai.ingestion.models import SourceDocument
 from customs_ai.parsers.models import ParsedPdfDocument, ParsedWorkbook
@@ -94,8 +95,11 @@ class TransportExtractionService:
         status = ExtractionStatus.NEEDS_REVIEW if issues else ExtractionStatus.EXTRACTED
         if ExtractionStatus.FAILED in {headers.status, refs.status}:
             status = ExtractionStatus.FAILED
-        return TransportExtractionResult(transport_document=TransportDocument.model_validate(data), status=status,
-            issues=issues, candidates=list(headers.candidates) + list(refs.candidates))
+        candidate_document = TransportDocument.model_validate(data)
+        candidates = list(headers.candidates) + list(refs.candidates)
+        if status == ExtractionStatus.EXTRACTED:
+            candidates.extend(transport_visual_context(document, kind, candidate_document.gross_weight))
+        return TransportExtractionResult(transport_document=candidate_document, status=status, issues=issues, candidates=candidates)
 
     def extract_transport_document(self, document_id, *, expected_active_extraction_id=None,
                                    expected_source_file_hash=None, expected_processing_status=None):

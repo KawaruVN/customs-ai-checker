@@ -159,6 +159,25 @@ def test_chargeable_only_an_cannot_supply_gross_and_eta_cannot_supply_actual_arr
     assert result.arrival_notice.chargeable_weight.normalized_value == Decimal("120.00")
 
 
+@pytest.mark.parametrize("title", ["GIẤY THÔNG BÁO HÀNG ĐẾN", "  Giấy  thông báo hàng đến："])
+def test_full_vietnamese_arrival_title_preserves_bill_reference(title):
+    result = extract_arrival_notice(pdf(
+        f"{title}\nARRIVAL NOTICE NO: AN0001\nB/L NO: 000009\nGROSS WEIGHT: 113.00"
+    ), mode="SEA")
+    assert result.status == ExtractionStatus.EXTRACTED
+    assert result.arrival_notice.bill_number.normalized_value == "000009"
+    assert result.arrival_notice.bill_number.page == 1
+
+
+@pytest.mark.parametrize("mode", ["SEA", "AIR"])
+@pytest.mark.parametrize("cue", ["BIỂN SỐ XE车牌: QA-1234", "MODE OF TRANSPORT: ROAD"])
+def test_vietnamese_arrival_with_road_evidence_does_not_supply_sea_or_air_actuals(mode, cue):
+    result = extract_arrival_notice(pdf(f"GIẤY THÔNG BÁO HÀNG ĐẾN\n{cue}\nGROSS WEIGHT: 113.00"), mode=mode)
+    assert result.status == ExtractionStatus.NEEDS_REVIEW
+    assert result.arrival_notice.gross_weight is None
+    assert result.issues[0].code == "ARRIVAL_KIND_NOT_ESTABLISHED"
+
+
 @pytest.mark.parametrize("title", ["AIR WAYBILL", "SEA WAYBILL", "CARGO MANIFEST", "NOTES: ARRIVAL NOTICE", "ARRIVAL NOTICE\nCOMMERCIAL INVOICE"])
 def test_wrong_ambiguous_or_embedded_an_titles_do_not_authorize_extraction(title):
     result = extract_arrival_notice(pdf(title + "\nAWB NO: 000009\nGROSS WEIGHT: 113.00"), mode="AIR")

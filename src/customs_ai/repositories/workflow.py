@@ -10,6 +10,9 @@ from uuid import uuid4
 from customs_ai.repositories.database import get_connection, init_db
 
 
+_CO_SCAN_CONTRACT = "co-scan-evidence/1"
+
+
 class WorkflowConflict(ValueError):
     pass
 
@@ -118,6 +121,10 @@ class WorkflowRepository:
             source = db.execute("SELECT shipment_id,file_hash FROM source_documents WHERE document_id=?", (document_id,)).fetchone()
             if source is None or source["file_hash"] != source_hash:
                 raise WorkflowConflict("Evidence source changed.")
+            scan = db.execute("SELECT payload_json FROM workflow_evidence WHERE document_id=? AND contract_version=? ORDER BY version DESC LIMIT 1",
+                              (document_id, _CO_SCAN_CONTRACT)).fetchone()
+            if scan is not None and json.loads(scan["payload_json"]).get("evidence") is not None:
+                raise WorkflowConflict("Arrival evidence conflicts with a current C/O scan.")
             version = db.execute("SELECT COALESCE(MAX(version),0)+1 FROM workflow_evidence WHERE document_id=?", (document_id,)).fetchone()[0]
             db.execute("INSERT INTO workflow_evidence VALUES (?,?,?,?,?,?)", (document_id, version, source_hash, "dossier-evidence-1", text, _now()))
             self._event(db, source["shipment_id"], "ARRIVAL_EVIDENCE_EXTRACTED", "local-extractor", document_id)
@@ -132,7 +139,8 @@ class WorkflowRepository:
         from customs_ai.extraction.enums import ExtractionStatus
         from customs_ai.repositories.extraction_models import _decode_value, _unique_object, _reject_constant
         with closing(get_connection()) as db:
-            row = db.execute("SELECT * FROM workflow_evidence WHERE document_id=? ORDER BY version DESC LIMIT 1", (document_id,)).fetchone()
+            row = db.execute("SELECT * FROM workflow_evidence WHERE document_id=? AND contract_version<>? ORDER BY version DESC LIMIT 1",
+                             (document_id, _CO_SCAN_CONTRACT)).fetchone()
         if not row:
             return None
         data = json.loads(row["payload_json"], object_pairs_hook=_unique_object, parse_constant=_reject_constant)
@@ -147,6 +155,56 @@ class WorkflowRepository:
         result = ArrivalExtractionResult.model_validate(data["result"])
         if result.arrival_notice.meta.document_id != document_id or result.arrival_notice.meta.source_hash != row["source_hash"]:
             raise ValueError("Arrival evidence source differs from its stored identity.")
+        return result
+
+    def get_co_scan(self, document_id):
+        from customs_ai.extraction.co_scan import CoScanResult
+
+        with closing(get_connection()) as db:
+            row = db.execute("SELECT * FROM workflow_evidence WHERE document_id=? AND contract_version=? ORDER BY version DESC LIMIT 1",
+                             (document_id, _CO_SCAN_CONTRACT)).fetchone()
+        if row is None:
+            return None
+        result = CoScanResult.model_validate_json(row["payload_json"])
+        if (result.document_id != document_id or result.source_hash != row["source_hash"] or not result.snapshot_id
+                or result.evidence and (result.evidence.kind != "CERTIFICATE_OF_ORIGIN"
+                    or result.evidence.meta.document_id != document_id
+                    or result.evidence.meta.source_hash != result.source_hash
+                    or result.evidence.meta.shipment_scope != result.shipment_id
+                    or result.evidence.meta.extraction_id != result.snapshot_id)):
+            raise ValueError("C/O scan evidence differs from its stored identity.")
+        return result
+
+    def save_co_scan(self, result, *, expected_snapshot_id):
+        from customs_ai.extraction.co_scan import CoScanResult
+
+        result = CoScanResult.model_validate(result.model_dump(mode="python"))
+        result.snapshot_id = "CO-" + uuid4().hex
+        if result.evidence:
+            result.evidence.meta.extraction_id = result.snapshot_id
+        payload = result.model_dump_json()
+        with closing(get_connection()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            source = db.execute("SELECT shipment_id,file_hash,detected_document_type FROM source_documents WHERE document_id=?",
+                                (result.document_id,)).fetchone()
+            prior = db.execute("SELECT payload_json FROM workflow_evidence WHERE document_id=? AND contract_version=? ORDER BY version DESC LIMIT 1",
+                               (result.document_id, _CO_SCAN_CONTRACT)).fetchone()
+            latest = CoScanResult.model_validate_json(prior["payload_json"]).snapshot_id if prior else None
+            if latest != expected_snapshot_id:
+                raise WorkflowConflict("C/O scan changed while reading; reload current evidence.")
+            other = db.execute("SELECT 1 FROM workflow_evidence WHERE document_id=? AND contract_version<>? LIMIT 1",
+                               (result.document_id, _CO_SCAN_CONTRACT)).fetchone()
+            extraction = db.execute("SELECT 1 FROM document_extractions WHERE document_id=? AND is_active=1",
+                                    (result.document_id,)).fetchone()
+            if (source is None or source["shipment_id"] != result.shipment_id or source["file_hash"] != result.source_hash
+                    or source["detected_document_type"] not in {None, "UNKNOWN", "OTHER", "CERTIFICATE_OF_ORIGIN"}
+                    or other or extraction):
+                raise WorkflowConflict("C/O source or evidence role changed while reading.")
+            version = db.execute("SELECT COALESCE(MAX(version),0)+1 FROM workflow_evidence WHERE document_id=?",
+                                 (result.document_id,)).fetchone()[0]
+            db.execute("INSERT INTO workflow_evidence VALUES (?,?,?,?,?,?)",
+                       (result.document_id, version, result.source_hash, _CO_SCAN_CONTRACT, payload, _now()))
+            self._event(db, result.shipment_id, "CO_SCAN_READ", "local-extractor", result.document_id)
         return result
 
     def save_report(self, shipment_id, draft_version, fingerprint, report):

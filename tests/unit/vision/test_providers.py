@@ -12,6 +12,23 @@ from customs_ai.vision.providers.paddle_vl_client import LocalPaddleVlServiceCli
 from customs_ai.vision.providers.rapidocr import RapidOcrProvider
 
 
+def test_local_paddle_transport_disables_environment_proxy_and_redirects(monkeypatch):
+    real_client = httpx.Client
+    seen = {}
+
+    def observe(**kwargs):
+        seen.update(kwargs)
+        return real_client(**kwargs)
+
+    monkeypatch.setattr(httpx, "Client", observe)
+    client = LocalPaddleVlServiceClient()
+    try:
+        assert seen["trust_env"] is False
+        assert seen["follow_redirects"] is False
+    finally:
+        client.client.close()
+
+
 def _image():
     return Image.new("RGB", (20, 20), "white")
 
