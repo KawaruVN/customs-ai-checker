@@ -303,7 +303,143 @@ $('emptyAction').onclick = () => {
 };
 $('cancel').onclick = () => $('createBox').close();
 $('guide').onclick = () => $('help').showModal();
+const slotDefs = {
+  invoice: ['INV', 'Invoice', 'Hóa đơn thương mại'],
+  packing: ['PL', 'Packing List', 'Phiếu đóng gói'],
+  bill: ['B/L', 'Vận đơn', 'B/L hoặc AWB'],
+  arrival: ['AN', 'Arrival Notice', 'Thông báo hàng đến'],
+  co: ['C/O', 'Xuất xứ', 'C/O và bản scan Form E'],
+  declaration: ['TK', 'Tờ khai ECUS', 'Bảng kê và bản in Excel'],
+};
+const pickedFiles = new Map();
+
+function resetPreview() {
+  $('quickResult').hidden = true;
+  $('quickResult').replaceChildren();
+  const all = [...pickedFiles.values()].flat();
+  $('picked').textContent = all.length
+    ? all.length + ' tệp · ' + (all.reduce((n, f) => n + f.size, 0) / 1048576).toFixed(2) + ' MB'
+    : 'PDF, XLS, XLSX · Tối đa 20 tệp';
+  $('runQuick').disabled = $('clearQuick').disabled = !all.length;
+}
+
+for (const [role, [code, name, hint]] of Object.entries(slotDefs)) {
+  const group = node('div', undefined, 'slot');
+  const button = node('button', undefined, 'secondary');
+  const input = node('input');
+  const list = node('div');
+  const label = node('span');
+  const marker = node('span');
+  icon(marker, 'upload');
+  label.append(node('strong', name), node('small', hint));
+  button.append(node('b', code), label, marker);
+  button.type = 'button';
+  button.setAttribute('aria-label', 'Thêm ' + name);
+  input.type = 'file';
+  input.hidden = input.multiple = true;
+  input.accept = role === 'declaration' ? '.xls,.xlsx' : '.pdf,.xls,.xlsx';
+  input.id = 'slot-' + role;
+  const files = [];
+  pickedFiles.set(role, files);
+  function draw() {
+    list.replaceChildren();
+    group.classList.toggle('filled', !!files.length);
+    files.forEach((file, index) => {
+      const line = node('div');
+      const remove = node('button', '×', 'secondary');
+      remove.setAttribute('aria-label', 'Bỏ ' + file.name);
+      remove.onclick = () => {
+        files.splice(index, 1);
+        draw();
+        button.focus();
+      };
+      line.append(node('span', file.name), remove);
+      list.append(line);
+    });
+    resetPreview();
+  }
+  function add(selection) {
+    if (pending || !selection.length) return;
+    if ([...pickedFiles.values()].flat().length + selection.length > 20)
+      return tell('Mỗi lượt kiểm nhanh nhận tối đa 20 tệp.', true);
+    const extensions = input.accept.split(',');
+    if ([...selection].some(file => !extensions.some(ext => file.name.toLowerCase().endsWith(ext))))
+      return tell('Ô ' + name + ' nhận ' + extensions.join(', ') + '. Vui lòng chọn lại.', true);
+    files.push(...selection);
+    draw();
+    tell('');
+  }
+  button.onclick = () => input.click();
+  input.onchange = () => {
+    add(input.files);
+    input.value = '';
+  };
+  button.ondragover = (e) => {
+    e.preventDefault();
+    if (!pending) group.classList.add('over');
+  };
+  button.ondragleave = () => group.classList.remove('over');
+  button.ondrop = (e) => {
+    e.preventDefault();
+    group.classList.remove('over');
+    add(e.dataTransfer.files);
+  };
+  group.append(button, input, list);
+  $('slots').append(group);
+}
+
+function clearQuick() {
+  for (const files of pickedFiles.values()) files.length = 0;
+  document.querySelectorAll('.slot').forEach(group => {
+    group.classList.remove('filled');
+    group.lastElementChild.replaceChildren();
+  });
+  resetPreview();
+}
+$('clearQuick').onclick = () => {
+  clearQuick();
+  tell('');
+};
+resetPreview();
+
+function runQuick(ocr) {
+  return action(async () => {
+    const panel = $('quickResult');
+    panel.replaceChildren();
+    panel.hidden = true;
+    const data = new FormData();
+    for (const [role, files] of pickedFiles) for (const file of files) data.append(role, file);
+    const result = await api('/quick-check' + (ocr ? '?ocr=true' : ''), {method: 'POST', body: data});
+    const reviews = result.files.filter(f => f.review);
+    const count = reviews.length + result.notes.length;
+    panel.append(node('h2', 'Kết quả sơ bộ' + (count ? ' · ' + count + ' điểm cần xem' : '')),
+      node('p', 'Chỉ so các tệp đã chọn. Chưa xác nhận cùng lô, phiên bản hoặc điều kiện khai báo.'));
+    if (result.missing.length) panel.append(node('p', 'Chưa có trong lượt này · ' + result.missing.join(', ')));
+    for (const note of result.notes) panel.append(node('p', note, 'quickWarning'));
+    for (const row of reviews)
+      panel.append(node('p', slotDefs[row.slot][1] + ' · ' + row.name + ' — ' + row.summary, 'quickWarning'));
+    if (reviews.some(row => row.scan)) {
+      const scan = node('button', 'Đọc thêm C/O scan trên máy');
+      scan.onclick = () => runQuick(true);
+      panel.append(scan);
+    }
+    if (!result.checks.length) panel.append(node('p', 'Chưa có phép đối chiếu hoàn tất. Xem kết quả đọc từng tệp.'));
+    for (const line of result.checks) panel.append(node('p', line, 'quickLine'));
+    const detail = node('details');
+    detail.open = !result.checks.length;
+    detail.append(node('summary', 'Chi tiết ' + result.files.length + ' tệp'));
+    for (const row of result.files)
+      detail.append(node('p', slotDefs[row.slot][1] + ' · ' + row.name + ' — ' + row.summary));
+    panel.append(detail);
+    panel.hidden = false;
+    panel.focus({preventScroll:true});
+    panel.scrollIntoView({block:'start'});
+  }, ocr ? 'Đang đọc thêm ảnh C/O trên máy…' : 'Đang đọc và đối chiếu từng ô chứng từ…');
+}
+$('runQuick').onclick = () => runQuick(false);
+
 function shell(open) {
+  if (open) clearQuick();
   $('workspace').hidden =
     $('flow').hidden =
     $('save').hidden =

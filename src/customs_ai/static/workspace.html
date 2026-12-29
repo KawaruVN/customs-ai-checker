@@ -52,11 +52,25 @@
         <div id="home">
           <div class="title">
             <div>
-              <h1>Hồ sơ lô hàng</h1>
-              <p>Quản lý chứng từ, đối chiếu tờ khai và theo dõi kết quả kiểm tra.</p>
+              <h1>Kiểm nhanh chứng từ</h1>
+              <p>Chọn hoặc thả tệp của cùng một lô vào từng ô. Có thể kiểm ngay khi chưa có tờ khai.</p>
             </div>
-            <button id="new"><span data-icon="plus"></span>Tạo hồ sơ mới</button>
+            <button id="new" class="secondary"><span data-icon="plus"></span>Tạo hồ sơ mới</button>
           </div>
+          <section id="quick" aria-label="Kiểm nhanh trên máy">
+            <div id="slots"></div>
+            <div class="quickActions">
+              <div>
+                <strong id="picked" aria-live="polite"></strong>
+                <p class="muted">Chỉ xử lý trên máy. Không lưu hồ sơ hoặc dùng tệp để huấn luyện.</p>
+              </div>
+              <div class="row">
+                <button class="secondary" id="clearQuick">Bỏ chọn tất cả</button>
+                <button id="runQuick"><span data-icon="check"></span>Kiểm tra ngay</button>
+              </div>
+            </div>
+            <div id="quickResult" tabindex="-1" hidden aria-live="polite"></div>
+          </section>
           <div class="metrics">
             <button data-filter="ALL" aria-pressed="true">
               <span data-icon="folder"></span><span>Tất cả hồ sơ<strong id="countALL">—</strong></span>
@@ -324,7 +338,12 @@
       </form>
     </dialog>
     <dialog id="help">
-      <h2>Quy trình kiểm tra</h2>
+      <h2>Kiểm nhanh chứng từ</h2>
+      <p>Về trang Hồ sơ lô hàng, thả tệp của một lô vào đúng ô và chọn Kiểm tra ngay.
+        Dùng dấu × để bỏ tệp đã chọn nhầm. Ô ECUS nhận cả bảng kê và bản in Excel.
+        Với C/O Form E dạng ảnh, chọn đọc thêm sau khi có kết quả sơ bộ.</p>
+      <p>Lượt kiểm nhanh không lưu tệp. Bỏ chọn tất cả trước khi chuyển sang lô khác.</p>
+      <h3>Kiểm tra và lưu hồ sơ</h3>
       <ol>
         <li>
           Tạo hồ sơ đúng phương thức. Tải hóa đơn, phiếu đóng gói, vận đơn và thông báo hàng đến (AN). Chọn

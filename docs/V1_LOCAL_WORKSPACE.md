@@ -1,7 +1,32 @@
 # Sử dụng Customs AI Checker V1 trên máy local
 
 Chạy ứng dụng theo [README](../README.md) và mở [trang làm việc](http://127.0.0.1:8000/).
-Ứng dụng lưu tệp nguồn và lịch sử hồ sơ trên máy. Chỉ phục vụ qua địa chỉ loopback.
+Ứng dụng chỉ phục vụ qua địa chỉ loopback.
+
+## Kiểm nhanh một lô
+
+Tại trang đầu, chọn hoặc kéo thả tệp vào từng ô **Invoice**, **Packing List**,
+**Vận đơn**, **Arrival Notice**, **Xuất xứ** và **Tờ khai ECUS**. Bấm
+**Kiểm tra ngay** khi đã chọn xong. Có thể bắt đầu với chỉ một Invoice.
+Mỗi lượt nhận tối đa 20 tệp PDF, XLS hoặc XLSX với tổng dung lượng mặc định 50 MB.
+Để sửa ô, bấm × cạnh tên tệp rồi thêm lại. Bấm **Bỏ chọn tất cả** trước khi đổi lô.
+
+- Hệ thống dùng ô đã chọn để đọc và báo khi nội dung không đủ căn cứ.
+  Nhiều bản Invoice, Packing List, vận đơn hoặc AN trong cùng ô sẽ không được tự gộp.
+- Xem phép nhân, cộng trên Invoice và đối chiếu lượng với Packing List khi có
+  tham chiếu và cặp dòng rõ ràng. Với B/L hoặc AWB và AN, xem số vận đơn,
+  kiện và trọng lượng có đơn vị. Chưa hỗ trợ xác minh vận tải đường bộ.
+- Ô ECUS nhận một bảng kê, một bản in Excel hoặc cả hai của cùng tờ khai.
+  Có thể so tổng cùng tiền tệ với hóa đơn. Chưa ghép từng dòng tờ khai với Invoice.
+- Ô C/O đọc số tham chiếu. Với bản scan Form E, chọn **Đọc thêm C/O scan trên máy**
+  rồi đối chiếu ảnh gốc. Không kết luận về ưu đãi.
+
+Kết quả chỉ bao gồm các phép kiểm được hiển thị. Tệp được xử lý tạm trên máy,
+không tạo hồ sơ, không gọi AI bên ngoài và không dùng để huấn luyện.
+Thay đổi tệp hoặc mở một hồ sơ sẽ xóa kết quả nhanh trên màn hình.
+Để xác minh phạm vi, phiên bản, nguồn bắt buộc và lưu báo cáo, dùng quy trình dưới đây.
+
+## Hồ sơ lưu trên máy
 
 Ở **Hồ sơ lô hàng**, tìm theo tên hoặc mã lô, lọc theo phương thức và tiến độ.
 Danh sách hiển thị tối đa 1.000 hồ sơ tạo gần nhất, mỗi trang 10 hồ sơ.

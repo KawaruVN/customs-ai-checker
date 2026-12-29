@@ -39,7 +39,7 @@ app.include_router(routes.router)
 # V1 is a loopback/local workspace, not an unauthenticated public service.
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "[::1]", "testserver"])
 
-_UPLOAD_PATH = re.compile(r"/shipments/[^/]+/documents/?")
+_UPLOAD_PATH = re.compile(r"/(?:shipments/[^/]+/documents|quick-check)/?")
 _UPLOAD_ENVELOPE_BYTES = 64 * 1024
 
 

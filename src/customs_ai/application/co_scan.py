@@ -59,6 +59,17 @@ def read_scanned_co(shipment_id: str, document_id: str):
         snapshot = handle.read(source.file_size + 1)
     if len(snapshot) != source.file_size or sha256(snapshot).hexdigest() != source.file_hash:
         raise WorkflowConflict("Source bytes changed; upload a revision and reprocess.")
+    result = scan_snapshot(snapshot, parsed, shipment_id)
+    from customs_ai.application.workspace import _file_hash
+    _file_hash(source)
+    return workflow.save_co_scan(result, expected_snapshot_id=prior.snapshot_id if prior else None)
+
+
+def scan_snapshot(snapshot: bytes, parsed: ParsedPdfDocument, shipment_id: str):
+    """Local OCR only. The caller decides whether to retain a result."""
+    if not 1 <= parsed.page_count <= settings.vision.max_visual_pages:
+        raise WorkflowConflict("C/O scan exceeds the local OCR page limit.")
+    quality = TextQualityEvaluator()
     renderer = PdfRenderer()
     focused_renderer = PdfRenderer(settings.vision.model_copy(update={"render_dpi": max(settings.vision.render_dpi, 400)}))
     providers = (WindowsOcrProvider(), RapidOcrProvider())
@@ -93,13 +104,11 @@ def read_scanned_co(shipment_id: str, document_id: str):
             if date_box is not None:
                 certifications[index + 1] = _read_region(snapshot, index, date_box, page_size, providers, focused_renderer)
         pages.append(results)
-    result = read_co_scan(document_id, shipment_id, source.file_hash, pages, quality,
+    result = read_co_scan(parsed.document_id, shipment_id, sha256(snapshot).hexdigest(), pages, quality,
                           focused_pages=focused, certification_pages=certifications)
     if unavailable:
         result.issues.append("CO_LOCAL_OCR_ENGINE_UNAVAILABLE")
     if render_failed:
         result.issues.append("CO_PAGE_RENDER_FAILED")
 
-    from customs_ai.application.workspace import _file_hash
-    _file_hash(source)
-    return workflow.save_co_scan(result, expected_snapshot_id=prior.snapshot_id if prior else None)
+    return result

@@ -64,6 +64,16 @@ def scan_case(monkeypatch):
         yield client, shipment, response.json()["document_id"], inputs
 
 
+def test_quick_co_is_opt_in_and_does_not_store_ocr(scan_case):
+    client, shipment, doc, _ = scan_case
+    files = {"co": ("scan.pdf", _scan_fixture(), "application/pdf")}
+    first = client.post("/quick-check", files=files).json()["files"][0]
+    assert first["review"] and first["scan"]
+    after = client.post("/quick-check?ocr=true", files=files).json()["files"][0]
+    assert after["review"] and "0000456-AB" in after["summary"]
+    assert not client.get(f"/v1/shipments/{shipment}/documents/{doc}/evidence").json().get("co_scan")
+
+
 def test_scan_persists_verified_evidence_and_conflicting_reread_invalidates_prior_draft(scan_case):
     client, shipment, document_id, inputs = scan_case
     base = f"/v1/shipments/{shipment}"

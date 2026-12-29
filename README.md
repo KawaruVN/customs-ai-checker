@@ -81,7 +81,9 @@ python -m pip install -e ".[test]"
 .\scripts\run-local.ps1
 ```
 
-Mở [ứng dụng](http://127.0.0.1:8000/) trong trình duyệt. Tạo hồ sơ AIR hoặc SEA,
+Mở [ứng dụng](http://127.0.0.1:8000/). Để **kiểm nhanh**, thả chứng từ một lô
+vào từng ô và bấm **Kiểm tra ngay**. Kết quả sơ bộ này không lưu thành hồ sơ.
+Để **lưu và xác minh**, tạo hồ sơ AIR hoặc SEA,
 tải Invoice, Packing List, vận đơn và Arrival Notice lên. Sau khi trích xuất, mở
 chi tiết từng chứng từ, xác nhận đúng lô và bản đang có hiệu lực, nhập tờ khai và
 bằng chứng. Lưu bản nháp rồi chọn **Chạy kiểm tra**. Có thể xuất báo cáo Excel

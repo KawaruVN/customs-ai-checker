@@ -8,7 +8,9 @@ from datetime import datetime, timezone
 from typing import Literal
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException, Header
+from fastapi import APIRouter, HTTPException, Header, Request
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -17,6 +19,21 @@ from customs_ai.domain.dossier import AcceptedException, DossierInput
 from customs_ai.repositories.workflow import WorkflowConflict, WorkflowRepository
 
 router = APIRouter(tags=["local-workspace"])
+
+
+@router.post("/quick-check")
+async def quick_check(request: Request, ocr: bool = False):
+    from customs_ai.application.quick_check import SLOTS, preview
+    from customs_ai.config import settings
+
+    async with request.form(max_files=20, max_fields=0) as form:
+        files = form.multi_items()
+        if not files or any(role not in SLOTS or not isinstance(file, UploadFile) for role, file in files):
+            raise HTTPException(400, "Hãy chọn tệp theo đúng ô chứng từ.")
+        if sum(file.size or 0 for _, file in files) > settings.max_upload_size_mb * 1024 * 1024:
+            raise HTTPException(413, "Tổng dung lượng vượt giới hạn tải lên.")
+        report = await run_in_threadpool(preview, files, ocr=ocr)
+        return JSONResponse(report, headers={"Cache-Control": "no-store"})
 
 
 class ShipmentCreate(BaseModel):
