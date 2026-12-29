@@ -91,3 +91,99 @@ def test_slot_boundary(client, monkeypatch):
     monkeypatch.setattr(settings, "max_upload_size_mb", 1)
     assert client.post("/quick-check", files={"bill": ("a.pdf", bytes(1024**2+1))}).status_code == 413
     assert client.post("/quick-check", files={"bill": ("a.pdf", bytes(2*1024**2))}).status_code == 413
+
+
+def word(body, *, macro=False):
+    from zipfile import ZipFile
+    data = BytesIO()
+    xml = ('<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+           f'<w:body>{body}</w:body></w:document>')
+    with ZipFile(data, "w") as z:
+        z.writestr("word/document.xml", xml)
+        if macro:
+            z.writestr("word/vbaProject.bin", "test")
+    return "input.docx", data.getvalue()
+
+
+def test_word_paragraph_and_table_preview_without_persistence(client):
+    body = ('<w:p><w:r><w:t>Invoice No: 00</w:t></w:r><w:r><w:t>11</w:t></w:r></w:p>'
+            '<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Total amount</w:t></w:r></w:p></w:tc>'
+            '<w:tc><w:p><w:r><w:t>0.00 USD</w:t></w:r></w:p></w:tc></w:tr></w:tbl>'
+            '<w:p><w:r><w:rPr><w:vanish/></w:rPr><w:t>Invoice No: HIDDEN</w:t></w:r></w:p>'
+            '<w:del><w:p><w:r><w:t>Invoice No: DELETED</w:t></w:r></w:p></w:del>')
+    response = client.post("/quick-check", files={"invoice": word(body)})
+    row, = response.json()["files"]
+    assert row["review"] and "0011" in row["summary"] and "0.00 USD" in row["summary"]
+    assert row["fields"][1]["source"] == "bảng 1, dòng 1"
+    assert "HIDDEN" not in response.text and "DELETED" not in response.text
+    assert not response.json()["checks"] and not client.get("/v1/shipments?summary=true").json()
+
+
+@pytest.mark.parametrize("file", [word("<w:p/>", macro=True), ("fake.docx", b"bad"),
+                                  word("<w:p><w:r><w:instrText>TEST</w:instrText></w:r></w:p>")])
+def test_word_bad_payload_isolated(client, file):
+    result = client.post("/quick-check", files={"invoice": file}).json()
+    assert result["files"][0]["review"] and "excerpts" not in result["files"][0]
+
+
+def _blank_pdf(width=2400, count=1):
+    from pypdf import PdfWriter
+    writer = PdfWriter()
+    for _ in range(count):
+        writer.add_blank_page(width=width, height=1712)
+    data = BytesIO()
+    writer.write(data)
+    return "scan.pdf", data.getvalue()
+
+
+def test_scan_and_independent_bilingual_arrival_are_not_trusted(client, monkeypatch):
+    from customs_ai.vision.models import ProviderTextResult
+
+    class Local:
+        def process(self, image):
+            assert max(image.size) <= 3000
+            if image.width < 3000:
+                lines = ["PROFORMA INVOICE", "AWB No: 0001234", "Total Invoice Amount:", "200.00 USD",
+                         "Total Gross Weight: 0.50 kg"]
+                boxes = [[0, 0, 80, 10], [0, 20, 110, 10], [0, 40, 100, 10], [130, 41, 80, 10], [0, 60, 150, 10]]
+                return ProviderTextResult(provider="local", text="\n".join(lines),
+                    structured_content={"lines": [{"text": t, "bounds": b} for t, b in zip(lines, boxes)]})
+            return ProviderTextResult(provider="local", text="AWB No.\nAWB No: 000 123 4\nWAYBILL 00 01234")
+
+    monkeypatch.setattr("customs_ai.application.quick_check.local_readers", lambda: [Local()])
+    arrival = security["workspace"].native_pdf(
+        ["ARRIVAL NOTICE", "Airway bill : 0001234", "Gross Weight: 1.20kg", "Total piece: 1", "Arrival date: 01/02/2026"])
+    files = [("arrival", ("an.pdf", arrival)), ("bill", _blank_pdf()), ("invoice", _blank_pdf(600)),
+             ("declaration", ("g.xls", declaration["goods"](200)))]
+    result = client.post("/quick-check", files=files).json()
+    rows = {f["slot"]: f for f in result["files"]}
+    assert all(rows[key]["review"] for key in ("invoice", "bill", "arrival"))
+    assert "200.00 USD" in rows["invoice"]["summary"] and "OCR trang 1" in rows["invoice"]["summary"]
+    assert "01/02/2026" in rows["arrival"]["summary"] and "1.20kg" in rows["arrival"]["summary"]
+    assert any("trùng AN" in s for s in result["notes"])
+    assert any("0.50 kg" in s and "1.20kg" in s for s in result["notes"])
+    assert any("200.00 USD" in s and "tờ khai" in s for s in result["notes"])
+    assert all("AN" not in s for s in result["checks"])
+    assert "readiness" not in result
+
+
+def test_an_alone_keeps_zeros_and_omits_billing_weight(client):
+    source = security["workspace"].native_pdf(
+        ["ARRIVAL NOTICE", "AWB NO: 00001234", "ACTUAL PIECES: 0", "CHARGEABLE WEIGHT: 123 KG"])
+    row, = client.post("/quick-check", files={"arrival": ("an.pdf", source)}).json()["files"]
+    assert row["review"] and [(f["key"], f["raw"]) for f in row["fields"]] == [("bill", "00001234"), ("pieces", "0")]
+
+
+def test_ocr_engine_failure_and_page_limit(client, monkeypatch):
+    from customs_ai.vision.errors import OcrFailedError
+
+    class Broken:
+        def process(self, image):
+            raise OcrFailedError()
+    monkeypatch.setattr("customs_ai.application.quick_check.local_readers", lambda: [Broken()])
+    monkeypatch.setattr(settings.vision, "max_visual_pages", 1)
+    files = [("packing", _blank_pdf(count=2)), ("bill", _blank_pdf())]
+    result = client.post("/quick-check", files=files).json()
+    assert "giới hạn" in result["files"][0]["summary"]
+    assert result["files"][1]["incomplete"] and "OCR trang 1" in result["files"][1]["summary"]
+    assert not result["checks"]

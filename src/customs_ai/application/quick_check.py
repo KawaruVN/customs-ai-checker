@@ -4,17 +4,20 @@ from collections import Counter
 from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
+import re
 from tempfile import TemporaryDirectory
 
 from customs_ai.application.co_scan import scan_snapshot
 from customs_ai.application.declaration_preview import declaration_layout, preview_declaration
 from customs_ai.application.invoice_extraction import InvoiceExtractionService
 from customs_ai.application.packing_extraction import PackingExtractionService
+from customs_ai.application.quick_text import arrival_blocks, describe, local_readers, scan_blocks
 from customs_ai.application.transport_extraction import TransportExtractionService
 from customs_ai.classification.document_purpose import DocumentPurpose, document_purpose, visible_text
 from customs_ai.classification.enums import DocumentType
 from customs_ai.extraction.arrival import extract_arrival_notice
 from customs_ai.extraction.enums import ExtractionStatus
+from customs_ai.extraction.mapper import parse_decimal
 from customs_ai.extraction.supporting import read_supporting_evidence
 from customs_ai.extraction.transport_safety import exact_transport_kind
 from customs_ai.extraction.workflow_evidence import explicit_bill_hierarchy, read_weight_unit
@@ -25,6 +28,8 @@ from customs_ai.normalization.core import exact_product, exact_sum, normalize_cu
 from customs_ai.parsers.models import ParsedPdfDocument
 from customs_ai.parsers.pdf import read_native_layout
 from customs_ai.parsers.router import ParserRouter
+from customs_ai.parsers.word_preview import word_blocks
+from customs_ai.config import settings
 from customs_ai.repositories.source_documents import SourceDocumentRepository
 
 SLOTS = {"invoice": "Invoice", "packing": "Packing List", "bill": "Vận đơn",
@@ -154,15 +159,54 @@ def _declaration(documents, invoice, notes, checks):
                          f"{currency}. Xác nhận cùng lô và phạm vi trị giá.")
         else:
             checks.append("Tổng tờ khai bằng tổng Invoice. Chưa đối chiếu từng mặt hàng giữa hai bên.")
+    return total, currency
 
+
+def _review_links(rows, counts, declared, notes):
+    # Display tentative comparisons separately. Never use them as canonical evidence.
+    def unique(role, key):
+        if counts[role] != 1:
+            return None
+        values = [f["raw"] for row in rows if row["slot"] == role and not row.get("incomplete")
+                  for f in row.get("fields", []) if f["key"] == key]
+        if key == "bill":
+            values = [v.replace(" ", "") if v.replace(" ", "").isdigit() else v for v in values]
+        return values[0] if len(set(values)) == 1 else None
+
+    bill, arrival = unique("bill", "bill"), unique("arrival", "bill")
+    if bill and arrival:
+        if bill == arrival:
+            notes.append(f"Số vận đơn đọc thử trùng AN ({arrival}). Xác minh lại trên bản gốc.")
+        else:
+            notes.append(f"Số vận đơn đọc thử {bill} khác AN {arrival}. Kiểm tra ảnh và phiên bản.")
+    if arrival and arrival == unique("invoice", "bill"):
+        weights = []
+        for role in ("invoice", "arrival"):
+            raw = unique(role, "weight") or ""
+            match = re.fullmatch(r"([\d.,]+)\s*([a-zA-Z]+)", raw)
+            if match:
+                weights.append(weight_in_kg(parse_decimal(match[1]), match[2]))
+        if len(weights) == 2 and None not in weights and weights[0] != weights[1]:
+            notes.append(f"Cần kiểm tra trọng lượng cả bì của cùng số vận đơn. Invoice đọc thử "
+                         f"{unique('invoice', 'weight')}, AN {unique('arrival', 'weight')}. "
+                         "Đối chiếu phạm vi đóng gói và bản gốc trước khi sửa.")
+    amount = unique("invoice", "amount")
+    if declared and amount:
+        total, currency = declared
+        parts = amount.upper().split()
+        if len(parts) == 2 and parts.count(currency) == 1:
+            parts.remove(currency)
+            number = parse_decimal(parts[0])
+            if number is not None:
+                relation = "bằng" if number == total else "khác"
+                notes.append(f"Trị giá đọc thử {amount} {relation} tổng tờ khai {total} {currency}. "
+                             "Xác minh loại hóa đơn, cùng lô và số tiền trên bản gốc.")
 
 
 def _read(role, document, data, invoice_reader, mode, ocr):
     """The slot selects a reader. Contradictory content never silently changes roles."""
     pdf = isinstance(document, ParsedPdfDocument)
-    if pdf and invoice_reader._safe_pdf(document) is None:
-        if role != "co":
-            return None, "PDF có trang scan hoặc thiếu lớp chữ. Cần kiểm tra bản gốc."
+    if role == "co" and pdf and invoice_reader._safe_pdf(document) is None:
         if not ocr:
             return None, "C/O scan chưa đọc. Chọn đọc thêm bằng OCR trên máy."
         scan = scan_snapshot(data, document, "preview")
@@ -194,8 +238,6 @@ def _read(role, document, data, invoice_reader, mode, ocr):
     elif role == "arrival":
         if purpose != DocumentPurpose.ARRIVAL_NOTICE:
             return None, mismatch
-        if not mode:
-            return None, "Thêm một B/L hoặc AWB để xác định phương thức vận chuyển cho AN."
         result = extract_arrival_notice(document, mode=mode)
         value = result.arrival_notice
         summary = f"Vận đơn {_source(value.bill_number)} · Cả bì {_source(value.gross_weight)}"
@@ -231,10 +273,12 @@ def preview(files, *, ocr=False):
     notes, checks, rows = [], [], []
     seen, usable, declarations = set(), {}, []
     reader = InvoiceExtractionService(SourceDocumentRepository())
+    providers = local_readers()
+    available_pages = settings.vision.max_visual_pages
     for role, count in counts.items():
         if count > 1 and role not in {"declaration", "co"}:
             notes.append(f"{SLOTS[role]} có {count} tệp. Giữ một bản để đối chiếu chéo, chưa tự gộp số liệu.")
-    # AN depends on the mode of a single readable B/L or AWB, never selection order.
+    # Read AN independently. Only the formal reader requires a single, grounded mode.
     for index, (role, upload) in enumerate(sorted(files, key=lambda pair: pair[0] == "arrival"), 1):
         name = Path(upload.filename or "").name
         row = {"slot": role, "name": name, "review": True}
@@ -247,14 +291,39 @@ def preview(files, *, ocr=False):
             if digest in seen:
                 row["summary"] = "Trùng nội dung tệp khác. Kiểm tra lại các ô."
                 continue
+            if role == "declaration" and ext not in {".xls", ".xlsx"}:
+                row["summary"] = "Ô tờ khai nhận bảng kê hoặc bản in ECUS dạng Excel."
+                continue
             with TemporaryDirectory() as folder:
                 path = Path(folder) / ("input" + ext)
                 path.write_bytes(data)
                 validate_content_signature(path, ext)
+                if ext == ".docx":
+                    describe(row, word_blocks(path), "Word · Cần xác minh")
+                    seen.add(digest)
+                    continue
                 document = ParserRouter().get_parser(ext).parse(f"preview-{index}", path)
             bill = usable.get("bill")
+            pdf = isinstance(document, ParsedPdfDocument)
+            if pdf and role != "co" and reader._safe_pdf(document) is None:
+                if not 1 <= document.page_count <= available_pages:
+                    row["summary"] = "Vượt giới hạn OCR của lượt này. Hãy tách tệp hoặc giảm số trang."
+                    continue
+                available_pages -= document.page_count
+                describe(row, scan_blocks(document, data, providers), "OCR · Cần xác minh")
+                seen.add(digest)
+                continue
+            if role == "arrival" and not bill:
+                if document_purpose(visible_text(document)) != DocumentPurpose.ARRIVAL_NOTICE:
+                    row["summary"] = "Chưa xác định được tiêu đề thông báo hàng đến. Kiểm tra lại ô AN."
+                    continue
+                describe(row, arrival_blocks(document), "AN · Chưa xác minh vận đơn")
+                seen.add(digest)
+                continue
             value, row["summary"] = _read(role, document, data, reader, bill[2] if bill else None, ocr)
             if value is None:
+                if role == "arrival" and document_purpose(visible_text(document)) == DocumentPurpose.ARRIVAL_NOTICE:
+                    describe(row, arrival_blocks(document), "AN · Cần xác minh nguồn và đơn vị")
                 if role == "co" and not ocr and isinstance(document, ParsedPdfDocument) and reader._safe_pdf(document) is None:
                     row["scan"] = True
                 continue
@@ -277,10 +346,12 @@ def preview(files, *, ocr=False):
             _packing(invoice, usable["packing"], notes, checks)
     if "arrival" in usable and "bill" in usable:
         _transport(usable["bill"][:2], usable["arrival"], notes, checks)
+    declared = None
     if declarations:
         if len(declarations) != counts["declaration"]:
             notes.append("Có tệp tờ khai chưa đọc được. Chưa đối chiếu các dòng.")
         else:
-            _declaration(declarations, invoice, notes, checks)
+            declared = _declaration(declarations, invoice, notes, checks)
+    _review_links(rows, counts, declared, notes)
     missing = [SLOTS[key] for key in ("invoice", "packing", "bill", "arrival") if not counts[key]]
     return {"scope": "PREVIEW_ONLY", "files": rows, "notes": notes, "checks": checks, "missing": missing}

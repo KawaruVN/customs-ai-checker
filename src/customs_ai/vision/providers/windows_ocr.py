@@ -1,4 +1,4 @@
-"""Local Windows OCR for literal English text in scanned certificates."""
+"""Local Windows OCR with page-local text boxes for review."""
 
 from base64 import b64encode
 from io import BytesIO
@@ -51,9 +51,19 @@ $referenceLines = @($result.Lines | Where-Object { $_.Text -match '^\s*Reference
             @{ text = $_.Text; bounds = @($rect.X, $rect.Y, $rect.Width, $rect.Height) }
         }) }
     })
+$lines = @($result.Lines | ForEach-Object {
+    $boxes = @($_.Words | ForEach-Object { $_.BoundingRect })
+    if ($boxes.Count -gt 0) {
+        $firstBox = $boxes[0]
+        $lastBox = $boxes[-1]
+        $width = $lastBox.X + $lastBox.Width - $firstBox.X
+        @{ text = $_.Text; bounds = @($firstBox.X, $firstBox.Y, $width, $firstBox.Height) }
+    }
+})
 [Console]::Write((ConvertTo-Json -InputObject @{
     text = ($result.Lines.Text -join [Environment]::NewLine)
     references = $referenceLines
+    lines = $lines
 } -Depth 6 -Compress))
 """
 
@@ -85,6 +95,6 @@ class WindowsOcrProvider:
         try:
             parsed = json.loads(output.stdout)
             return ProviderTextResult(provider=self.name, text=parsed["text"].strip(),
-                                      structured_content={"references": parsed["references"]})
+                                      structured_content={"references": parsed["references"], "lines": parsed.get("lines", [])})
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
             raise OcrFailedError() from exc

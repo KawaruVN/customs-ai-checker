@@ -319,7 +319,7 @@ function resetPreview() {
   const all = [...pickedFiles.values()].flat();
   $('picked').textContent = all.length
     ? all.length + ' tệp · ' + (all.reduce((n, f) => n + f.size, 0) / 1048576).toFixed(2) + ' MB'
-    : 'PDF, XLS, XLSX · Tối đa 20 tệp';
+    : 'PDF, Word (.docx), XLS, XLSX · Tối đa 20 tệp';
   $('runQuick').disabled = $('clearQuick').disabled = !all.length;
 }
 
@@ -337,7 +337,7 @@ for (const [role, [code, name, hint]] of Object.entries(slotDefs)) {
   button.setAttribute('aria-label', 'Thêm ' + name);
   input.type = 'file';
   input.hidden = input.multiple = true;
-  input.accept = role === 'declaration' ? '.xls,.xlsx' : '.pdf,.xls,.xlsx';
+  input.accept = role === 'declaration' ? '.xls,.xlsx' : '.pdf,.docx,.xls,.xlsx';
   input.id = 'slot-' + role;
   const files = [];
   pickedFiles.set(role, files);
@@ -360,6 +360,8 @@ for (const [role, [code, name, hint]] of Object.entries(slotDefs)) {
   }
   function add(selection) {
     if (pending || !selection.length) return;
+    if ([...selection].some(file => file.name.toLowerCase().endsWith('.doc')))
+      return tell('Với Word đời cũ (.doc), hãy lưu thành .docx rồi chọn lại.', true);
     if ([...pickedFiles.values()].flat().length + selection.length > 20)
       return tell('Mỗi lượt kiểm nhanh nhận tối đa 20 tệp.', true);
     const extensions = input.accept.split(',');
@@ -411,22 +413,48 @@ function runQuick(ocr) {
     for (const [role, files] of pickedFiles) for (const file of files) data.append(role, file);
     const result = await api('/quick-check' + (ocr ? '?ocr=true' : ''), {method: 'POST', body: data});
     const reviews = result.files.filter(f => f.review);
-    const count = reviews.length + result.notes.length;
-    panel.append(node('h2', 'Kết quả sơ bộ' + (count ? ' · ' + count + ' điểm cần xem' : '')),
+    const labels = ['Kết quả sơ bộ'];
+    if (reviews.length) labels.push(reviews.length + ' tệp cần xác minh');
+    if (result.notes.length) labels.push(result.notes.length + ' lưu ý');
+    panel.append(node('h2', labels.join(' · ')),
       node('p', 'Chỉ so các tệp đã chọn. Chưa xác nhận cùng lô, phiên bản hoặc điều kiện khai báo.'));
     if (result.missing.length) panel.append(node('p', 'Chưa có trong lượt này · ' + result.missing.join(', ')));
     for (const note of result.notes) panel.append(node('p', note, 'quickWarning'));
-    for (const row of reviews)
-      panel.append(node('p', slotDefs[row.slot][1] + ' · ' + row.name + ' — ' + row.summary, 'quickWarning'));
+    for (const row of reviews) {
+      const title = slotDefs[row.slot][1] + ' · ' + row.name;
+      if (row.fields?.length && !row.incomplete) {
+        const card = node('div', undefined, 'readCard');
+        card.append(node('strong', title), node('span', row.heading));
+        const values = node('div', undefined, 'readValues');
+        for (const field of row.fields) {
+          const cell = node('div');
+          cell.append(node('small', field.label), node('strong', field.raw), node('small', field.source));
+          values.append(cell);
+        }
+        card.append(values);
+        panel.append(card);
+      } else {
+        panel.append(node('p', title + ' — ' + row.summary, 'quickWarning'));
+      }
+      if (row.excerpts?.length) {
+        const text = node('details', undefined, 'quickText');
+        text.append(node('summary', 'Xem chữ đọc được · ' + row.name));
+        for (const part of row.excerpts) {
+          text.append(node('strong', part.source), node('pre', part.text));
+        }
+        panel.append(text);
+      }
+    }
     if (reviews.some(row => row.scan)) {
       const scan = node('button', 'Đọc thêm C/O scan trên máy');
       scan.onclick = () => runQuick(true);
       panel.append(scan);
     }
-    if (!result.checks.length) panel.append(node('p', 'Chưa có phép đối chiếu hoàn tất. Xem kết quả đọc từng tệp.'));
+    if (!result.checks.length && !reviews.length)
+      panel.append(node('p', 'Chưa có phép đối chiếu hoàn tất. Xem kết quả đọc từng tệp.'));
     for (const line of result.checks) panel.append(node('p', line, 'quickLine'));
     const detail = node('details');
-    detail.open = !result.checks.length;
+    detail.open = !result.checks.length && reviews.length < result.files.length;
     detail.append(node('summary', 'Chi tiết ' + result.files.length + ' tệp'));
     for (const row of result.files)
       detail.append(node('p', slotDefs[row.slot][1] + ' · ' + row.name + ' — ' + row.summary));
@@ -434,7 +462,7 @@ function runQuick(ocr) {
     panel.hidden = false;
     panel.focus({preventScroll:true});
     panel.scrollIntoView({block:'start'});
-  }, ocr ? 'Đang đọc thêm ảnh C/O trên máy…' : 'Đang đọc và đối chiếu từng ô chứng từ…');
+  }, ocr ? 'Đang đọc thêm ảnh C/O trên máy…' : 'Đang đọc và đối chiếu. PDF scan sẽ được nhận dạng trên máy, có thể mất thêm thời gian…');
 }
 $('runQuick').onclick = () => runQuick(false);
 

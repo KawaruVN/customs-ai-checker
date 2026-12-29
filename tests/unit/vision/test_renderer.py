@@ -24,6 +24,16 @@ def test_renderer_respects_pixel_limit_and_uses_dedicated_error(tmp_path):
     assert exc.value.code == "PDF_RENDER_LIMIT_EXCEEDED"
 
 
+def test_quick_preview_fits_oversized_waybill_without_relaxing_pixel_limit(tmp_path):
+    path = tmp_path / "waybill.pdf"
+    _pdf(path, width=2400, height=1712)
+    renderer = PdfRenderer(VisionSettingsConfig(render_dpi=200, max_render_pixels=1_000_000))
+    with renderer.render_page(path, 0, max_side=3000) as image:
+        assert image.width == 1000 and 710 < image.height < 720
+    with pytest.raises(PdfRenderLimitExceededError):
+        renderer.render_page(path, 0)
+
+
 def test_renderer_does_not_modify_source(tmp_path):
     path = tmp_path / "page.pdf"
     _pdf(path)

@@ -8,11 +8,23 @@ Chạy ứng dụng theo [README](../README.md) và mở [trang làm việc](htt
 Tại trang đầu, chọn hoặc kéo thả tệp vào từng ô **Invoice**, **Packing List**,
 **Vận đơn**, **Arrival Notice**, **Xuất xứ** và **Tờ khai ECUS**. Bấm
 **Kiểm tra ngay** khi đã chọn xong. Có thể bắt đầu với chỉ một Invoice.
-Mỗi lượt nhận tối đa 20 tệp PDF, XLS hoặc XLSX với tổng dung lượng mặc định 50 MB.
+Mỗi lượt nhận tối đa 20 tệp PDF, Word (.docx), XLS hoặc XLSX với tổng dung lượng mặc định 50 MB.
 Để sửa ô, bấm × cạnh tên tệp rồi thêm lại. Bấm **Bỏ chọn tất cả** trước khi đổi lô.
 
 - Hệ thống dùng ô đã chọn để đọc và báo khi nội dung không đủ căn cứ.
   Nhiều bản Invoice, Packing List, vận đơn hoặc AN trong cùng ô sẽ không được tự gộp.
+- Với Invoice, Packing List, vận đơn và AN dạng PDF, các trang thiếu chữ được đọc
+  bằng OCR trên máy. Windows OCR được thử trước, sau đó là RapidOCR nếu có cài đặt.
+  Trang khổ lớn được thu nhỏ trong giới hạn kết xuất. Kiểm tra lại bản gốc nếu
+  ảnh mờ, có trang không đọc được hoặc nhãn và giá trị nằm cách xa nhau.
+- Có thể chọn riêng AN. Hệ thống hiển thị số vận đơn, số kiện, trọng lượng
+  cả bì, ngày đến và các nhãn nhận diện được, kể cả khi chưa xác định phương thức.
+  Trọng lượng tính cước không thay thế trọng lượng cả bì.
+- Word được đọc thử theo đoạn văn và dòng bảng trong thân tài liệu. Chưa hỗ trợ
+  .doc đời cũ, trường động, đầu trang, chân trang và hình nhúng. Không mở macro.
+  Chọn **Xem chữ đọc được** để xem trích đoạn cục bộ (tối đa 100 phần, 24.000 ký tự).
+- Giá trị OCR, Word và AN chưa xác minh chỉ để đối chiếu sơ bộ. Các con số trùng
+  nhau không xác nhận cùng lô. Không dùng kết quả đọc thử để thay dữ liệu khai báo.
 - Xem phép nhân, cộng trên Invoice và đối chiếu lượng với Packing List khi có
   tham chiếu và cặp dòng rõ ràng. Với B/L hoặc AWB và AN, xem số vận đơn,
   kiện và trọng lượng có đơn vị. Chưa hỗ trợ xác minh vận tải đường bộ.
