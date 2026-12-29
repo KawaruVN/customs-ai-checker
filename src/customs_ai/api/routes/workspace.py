@@ -106,7 +106,20 @@ def _call(operation):
 @router.get("/", response_class=HTMLResponse)
 def workspace_ui():
     return HTMLResponse((Path(__file__).resolve().parents[2] / "static" / "workspace.html").read_text(encoding="utf-8"),
-                        headers={"Content-Security-Policy": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'"})
+                        headers={"Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; frame-ancestors 'none'",
+                                 "Cache-Control": "no-store"})
+
+
+@router.get("/workspace.css", include_in_schema=False)
+def workspace_styles():
+    return Response((Path(__file__).resolve().parents[2] / "static" / "workspace.css").read_bytes(),
+                    media_type="text/css", headers={"Cache-Control": "no-cache"})
+
+
+@router.get("/workspace.js", include_in_schema=False)
+def workspace_script():
+    return Response((Path(__file__).resolve().parents[2] / "static" / "workspace.js").read_bytes(),
+                    media_type="text/javascript", headers={"Cache-Control": "no-cache"})
 
 
 @router.post("/v1/shipments", status_code=201)
@@ -115,8 +128,8 @@ def create_shipment(body: ShipmentCreate):
 
 
 @router.get("/v1/shipments")
-def list_shipments():
-    return _call(lambda: WorkflowRepository().list())
+def list_shipments(summary: bool = False):
+    return _call(lambda: WorkflowRepository().list(summary=summary))
 
 
 @router.get("/v1/shipments/{shipment_id}")

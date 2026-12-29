@@ -3,14 +3,22 @@
 Chạy ứng dụng theo [README](../README.md) và mở [trang làm việc](http://127.0.0.1:8000/).
 Ứng dụng lưu tệp nguồn và lịch sử hồ sơ trên máy. Chỉ phục vụ qua địa chỉ loopback.
 
-1. Chọn **Hàng không** hoặc **Đường biển** và tạo hồ sơ. Tải Commercial Invoice,
-   Packing List, AWB hoặc B/L và Arrival Notice (AN). Bấm **Trích xuất chứng từ**.
+Ở **Hồ sơ lô hàng**, tìm theo tên hoặc mã lô, lọc theo phương thức và tiến độ.
+Danh sách hiển thị tối đa 1.000 hồ sơ tạo gần nhất, mỗi trang 10 hồ sơ.
+Nếu hai lô trùng tên, kiểm tra mã lô, phương thức và ngày tạo trước khi tiếp tục.
+Số tệp và số phiên bản chỉ cho biết tiến độ nhập liệu.
+
+1. Chọn **Tạo hồ sơ mới**, nhập tên, chọn **Hàng không** hoặc **Đường biển**.
+   Ở **Chứng từ**, chọn hoặc kéo thả Commercial Invoice, Packing List, AWB
+   hoặc B/L và Arrival Notice (AN), rồi bấm **Tải tệp lên** và **Trích xuất chứng từ**.
 2. Mở từng chứng từ để xem giá trị, dữ liệu gốc, trang PDF hoặc ô Excel và các vấn
-   đề trích xuất. Xác nhận phạm vi lô, cấp chứng từ và bản đang có hiệu lực. Nếu
+   đề trích xuất. Ở **Xác minh nguồn**, nhập tên người thực hiện, xác nhận phạm vi
+   lô, cấp chứng từ và bản đang có hiệu lực. Nếu
    dùng bản mới thay bản cũ, chọn **Loại bản này khỏi hồ sơ** và ghi căn cứ.
    Có thể đưa bản cũ vào lại để review. Sau khi trích xuất lại, xác nhận lại các
    bản trích xuất vừa thay đổi.
-3. Nhập các giá trị tờ khai và dòng hàng. Với một hóa đơn, nhập số dòng gốc của hóa
+3. Ở **Tờ khai**, nhập các giá trị và dòng hàng. Dùng ô tìm để lọc theo số dòng,
+   mã, mô tả và HS. Với một hóa đơn, nhập số dòng gốc của hóa
    đơn. Với nhiều hóa đơn, nhập `SỐ_HÓA_ĐƠN:SỐ_DÒNG`. Cung cấp ngày cho từng hóa
    đơn bằng cặp `SỐ=YYYY-MM-DD`. Packing List cần tổng kiện, loại kiện và
    trọng lượng cả bì. Dùng nhãn đơn vị riêng trên cùng trang hoặc sheet với trọng
@@ -24,7 +32,7 @@ Chạy ứng dụng theo [README](../README.md) và mở [trang làm việc](htt
    tương ứng, xác nhận phạm vi và nhập số tham chiếu đã khai. Phần đối chiếu kiểm
    tra sự hiện diện và trùng khớp của số tham chiếu. Xác nhận hiệu lực và căn cứ áp
    dụng thuộc người có chuyên môn.
-5. Bấm **Lưu bản nháp**, rồi **Chạy kiểm tra**. Báo cáo tách riêng tuân thủ tờ khai,
+5. Bấm **Lưu bản nháp**, rồi **Chạy kiểm tra**. Ở **Kết quả kiểm tra**, xem riêng tuân thủ tờ khai,
    đối soát chứng từ và trạng thái sẵn sàng. `NOT_CHECKED` ở trường trọng yếu dẫn
    đến `BLOCK`. Xem dữ liệu nguồn, lý do và hành động tiếp theo, rồi lưu phiên bản
    sửa và kiểm tra lại. Bấm tên tệp trong báo cáo để xem bằng chứng nguồn.
@@ -32,10 +40,28 @@ Chạy ứng dụng theo [README](../README.md) và mở [trang làm việc](htt
    quan, Kiểm tra và Bằng chứng. Báo cáo cũ hiển thị trạng thái hiện tại là `BLOCK`.
    Nếu sửa bản nháp, hãy lưu trước khi kiểm tra hoặc tải báo cáo. Khi phiên bản
    khác với bản đang xem, đọc lại bản đã lưu rồi kiểm tra lại.
+   Mở **Lịch sử** để xem thời điểm và người thực hiện từng thao tác được ghi nhận.
+
+### Tìm và xử lý sai lệch
+
+Chọn **Vấn đề trọng yếu**, nhập tên chỉ tiêu, mã hoặc số dòng. Mở cột **Bằng chứng**
+để xem giá trị gốc, tệp và vị trí. Chọn **Xem tờ khai** để trở về trường cần sửa
+khi đã xác định được tham chiếu. Khi phải đọc lại tệp, hãy lưu phần đang sửa
+trước. Bản trích xuất mới có thể cần xác minh lại.
+
+Ví dụ, nếu hóa đơn và phiếu đóng gói đều ghi 2 chiếc nhưng khai 3 chiếc,
+đối soát hai chứng từ có thể đạt trong khi tờ khai và toàn bộ hồ sơ bị chặn.
+Nếu hai nguồn khác nhau, hệ thống giữ sai lệch và chưa đưa ra số bắt buộc
+cho dòng đó. Xem kết quả tổng thể trước khi quyết định sử dụng báo cáo.
+
+Khi có dòng thiếu, các cặp Invoice và Packing List đã ghép chắc chắn vẫn
+được đối chiếu riêng. Ví dụ, thiếu dòng 45 không xóa lỗi số lượng trên dòng 12.
+Nếu nhập hai ngày cho cùng một số hóa đơn hoặc thừa dấu `=`, hãy sửa nội dung
+trước khi lưu. Một hóa đơn duy nhất có thể nhập ngày theo dạng `YYYY-MM-DD`.
 
 ### Xem trước dòng hàng từ Excel tờ khai
 
-Ở bước 2, tải bảng kê Excel hoặc bản in Excel của tờ khai nhập khẩu. Ở bước 3,
+Ở **Chứng từ**, tải bảng kê Excel hoặc bản in Excel của tờ khai nhập khẩu. Ở **Tờ khai**,
 mở **Nhập dòng hàng từ Excel tờ khai** và chọn **Đối chiếu và xem trước**.
 Khi chọn cả hai tệp, ứng dụng so sánh theo STT và số dòng được in trên tờ khai.
 Kiểm tra đúng lô và phiên bản bằng chứng từ gốc. Hai bảng có cùng số dòng

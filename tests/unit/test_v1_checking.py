@@ -97,6 +97,86 @@ def findings(report, field, lane):
     return [f for f in report.checks if f.field_id == field and f.lane == lane]
 
 
+@pytest.mark.parametrize("field,wrong,fid", [
+    ("quantity", Decimal("3"), "DF-21"), ("unit", "SET", "DF-21"),
+    ("description", "Other", "DF-22"), ("origin", "CN", "DF-22"),
+])
+def test_declaration_mismatch_does_not_claim_document_disagreement(field, wrong, fid):
+    dossier = case()
+    setattr(dossier.declaration.canonical.items[0], field, manual(wrong))
+    report = run_checks(dossier)
+    assert report.declaration_compliance == report.readiness == "BLOCK"
+    assert report.document_reconciliation == "RECONCILED"
+    assert findings(report, fid, "A")[0].status == "PASS"
+    assert findings(report, fid, "B")[0].status == "ERROR"
+
+
+def test_disagreeing_items_never_supply_a_winning_quantity():
+    dossier = case()
+    dossier.packing_lists[0].packing_list.items[0].quantity = source(Decimal("9"), "PL")
+    report = run_checks(dossier)
+    assert report.document_reconciliation == "OPEN" and report.readiness == "BLOCK"
+    assert findings(report, "DF-21", "A")[0].status == "ERROR"
+    check = findings(report, "DF-21", "B")[0]
+    assert check.status == "NOT_CHECKED" and check.required_value is None
+
+
+def _many_lines():
+    dossier = case()
+    invoice = dossier.invoices[0].invoice
+    packed = dossier.packing_lists[0].packing_list
+    declared = dossier.declaration.canonical
+    for index in range(2, 46):
+        item = invoice.items[0].model_copy(deep=True)
+        item.item_number = source(str(index), "INV")
+        item.item_code = source(f"P{index}", "INV")
+        invoice.items.append(item)
+        row = packed.items[0].model_copy(deep=True)
+        row.item_code = source(f"P{index}", "PL")
+        packed.items.append(row)
+        line = declared.items[0].model_copy(deep=True)
+        line.line_reference = manual(str(index))
+        declared.items.append(line)
+    invoice.total_amount = source(Decimal("450"), "INV")
+    declared.total_value = manual(Decimal("450"))
+    packed.items.reverse()
+    declared.items.reverse()
+    return dossier
+
+
+@pytest.mark.parametrize("missing", ["declaration", "packing", "unmatched"])
+def test_incomplete_lot_still_reports_known_packing_discrepancy(missing):
+    dossier = _many_lines()
+    packed = dossier.packing_lists[0].packing_list
+    packed.items[33].quantity = source(Decimal("9"), "PL")
+    if missing == "declaration":
+        dossier.declaration.canonical.items.pop(0)
+    elif missing == "packing":
+        packed.items.pop(0)
+    else:
+        packed.items[0].item_code = source("UNKNOWN", "PL")
+    report = run_checks(dossier)
+    assert report.readiness == "BLOCK" and report.document_reconciliation == "OPEN"
+    checks = findings(report, "DF-21", "A")
+    assert any(f.status == "NOT_CHECKED" for f in checks)
+    conflict, = [f for f in checks if f.status == "ERROR"]
+    assert conflict.calculation["line_reference"] == "12"
+    assert {s.value for s in conflict.source_values if s.field_path.endswith(".quantity")} == {2, 9}
+
+
+def test_single_wrong_line_has_local_evidence_despite_different_source_order():
+    dossier = _many_lines()
+    dossier.declaration.canonical.items[33].quantity = manual(Decimal("9"))
+    report = run_checks(dossier)
+    checks = findings(report, "DF-21", "B")
+    assert len(checks) == 45 and sum(c.status == "PASS" for c in checks) == 44
+    wrong, = [c for c in checks if c.status == "ERROR"]
+    assert wrong.calculation["line_reference"] == "12"
+    assert wrong.declaration_value["quantity"] == 9 and wrong.required_value["quantity"] == 2
+    assert {(v.document_id, v.field_path, v.page) for v in wrong.source_values if v.field_path.endswith(".quantity")} == {
+        ("INV", "items[11].quantity", 1), ("PL", "items[33].quantity", 1)}
+
+
 @pytest.mark.parametrize("mode", ["SEA", "AIR"])
 def test_complete_consistent_supported_dossier_is_ready_with_full_coverage(mode):
     dossier = case(mode)

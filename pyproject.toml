@@ -41,7 +41,7 @@ test = [
 where = ["src"]
 
 [tool.setuptools.package-data]
-customs_ai = ["static/*.html"]
+customs_ai = ["static/*.html", "static/*.css", "static/*.js"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

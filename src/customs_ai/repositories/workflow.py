@@ -58,8 +58,19 @@ class WorkflowRepository:
             raise LookupError("Shipment not found.")
         return dict(row)
 
-    def list(self):
+    def list(self, *, summary=False):
         with closing(get_connection()) as db:
+            if summary:
+                # Only physical counts and versions. Readiness requires a fresh source check.
+                return [dict(row) for row in db.execute("""
+                    SELECT s.*, COALESCE(d.files, 0) AS files,
+                           COALESCE((SELECT MAX(version) FROM workflow_drafts
+                                     WHERE shipment_id=s.shipment_id), 0) AS version
+                    FROM workflow_shipments s LEFT JOIN (
+                        SELECT shipment_id, COUNT(*) AS files FROM source_documents GROUP BY shipment_id
+                    ) d ON d.shipment_id=s.shipment_id
+                    ORDER BY s.created_at DESC LIMIT 1000
+                """)]
             return [dict(row) for row in db.execute("SELECT * FROM workflow_shipments ORDER BY created_at DESC LIMIT 1000")]
 
     def documents(self, shipment_id):

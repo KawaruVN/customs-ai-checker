@@ -241,9 +241,25 @@ def test_local_ui_escapes_untrusted_titles_via_text_content_and_security_headers
     create(client, title=payload)
     response = client.get("/")
     assert response.status_code == 200
-    assert "textContent" in response.text
+    assert 'src="/workspace.js"' in response.text and 'href="/workspace.css"' in response.text
+    script = client.get("/workspace.js")
+    assert "textContent" in script.text and "innerHTML" not in script.text
+    assert payload not in script.text and "text/javascript" in script.headers["content-type"]
+    assert "text/css" in client.get("/workspace.css").headers["content-type"]
+    assert "'unsafe-inline'" not in response.headers["content-security-policy"]
     assert payload not in response.text
     assert "object-src 'none'" in response.headers["content-security-policy"]
+
+
+def test_workspace_summary_identifies_same_title_without_claiming_readiness(client):
+    first, second = create(client), create(client)
+    upload(client, first)
+    assert save(client, second, candidate(client, second)).status_code == 200
+    rows = client.get("/v1/shipments?summary=true").json()
+    assert {row["shipment_id"]: (row["files"], row["version"]) for row in rows} == {
+        first: (1, 0), second: (0, 1)}
+    assert all("readiness" not in row for row in rows)
+    assert "files" not in client.get("/v1/shipments").json()[0]
 
 
 def test_manual_source_review_actor_is_bound_to_saved_correction_actor(client):

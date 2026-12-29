@@ -549,23 +549,52 @@ def run_checks(dossier: DossierInput, *, authorized_acceptors: frozenset[str] = 
     item_known = bool(item_known and None not in item_refs and len(item_refs) == len(set(item_refs))
                       and None not in declaration_refs and len(declaration_refs) == len(set(declaration_refs))
                       and set(item_refs) == set(declaration_refs))
-    item_ok = item_known
-    descriptions_known = item_known
-    amounts_known = item_known
-    descriptions_ok = item_ok
-    amounts_ok = item_ok
+    # Check completeness separately from evidence on each proven pair. A missing
+    # declaration row cannot erase an Invoice/PL discrepancy on another line.
+    pairs = {}
+    for index, match in enumerate(matches):
+        if match.packing_index is None:
+            continue
+        packing_record, packing_item = packing_rows[match.packing_index]
+        invoice_id = normalize_identifier(value(invoice_rows[index][0].invoice.invoice_number))
+        if invoice_id and invoice_id in _packing_invoice_refs(packing_record):
+            pairs[index] = packing_record, packing_item
+    row_numbers = {id(item): index for records, name in ((invoices, "invoice"), (packing, "packing_list"))
+                   for record in records for index, item in enumerate(getattr(record, name).items)}
+
+    def row_sources(record, item, names):
+        result = []
+        for name in names:
+            source = _source(record, item, name)
+            if source:
+                source.field_path = f"items[{row_numbers[id(item)]}].{name}"
+                result.append(source)
+        return result
+
+    def facts(row, names):
+        return {key: normalize_unit(value(row.unit)) if key == "unit" else value(getattr(row, key))
+                for key in names}
+
+    if not item_known or len(pairs) != len(invoice_rows):
+        references = [source for record, item in invoice_rows
+                      for source in row_sources(record, item, ("item_number", "item_code"))]
+        references.extend(source for record, item in packing_rows
+                          for source in row_sources(record, item, ("item_code",)))
+        incomplete = [("DF-21", "A"), ("DF-22", "A")]
+        if not item_known:
+            incomplete.extend([("DF-21", "B"), ("DF-22", "B"), ("DF-26", "B")])
+        for fid, lane in incomplete:
+            add(fid, lane, "NOT_CHECKED", "Chưa đủ căn cứ ghép toàn bộ dòng hàng. Kiểm tra số dòng gốc, dòng trùng hoặc thiếu.",
+                sources=references, calculation={"invoice_lines": item_refs, "declaration_lines": declaration_refs,
+                                                 "packing_count": len(packing_rows), "linked_pairs": len(pairs)})
     hs_ok = bool(decl_items)
     declarations_by_ref = dict(zip(declaration_refs, decl_items)) if item_known else {}
     for i, (record, item) in enumerate(invoice_rows):
         declaration = declarations_by_ref.get(item_refs[i])
         match = matches[i]
-        packed = None
-        if match.packing_index is not None:
-            packing_record, packing_item = packing_rows[match.packing_index]
-            if normalize_identifier(value(record.invoice.invoice_number)) in _packing_invoice_refs(packing_record):
-                packed = packing_item
+        packing_record, packed = pairs.get(i, (None, None))
         if declaration and draft and (identifiers := draft.item_identifiers.get(item_refs[i])):
-            invoice_index = next(j for j, row in enumerate(record.invoice.items) if row is item)
+            invoice_index = row_numbers[id(item)]
             for name, field in identifiers:
                 if field is None:
                     continue
@@ -578,42 +607,47 @@ def run_checks(dossier: DossierInput, *, authorized_acceptors: frozenset[str] = 
                 add("DF-22-IDENTIFIER", "B", status,
                     "Supplied item code and model are compared exactly with the matched Invoice line.",
                     key=f"declared-item:{i}:{name}", declared=declared, expected=expected,
-                    required=record.meta.document_id, sources=[evidence])
-        qty = value(item.quantity)
-        unit = normalize_unit(value(item.unit))
-        item_known = bool(item_known and declaration and packed and qty is not None and unit
-                          and value(declaration.quantity) is not None and value(packed.quantity) is not None
-                          and normalize_unit(value(declaration.unit)) and normalize_unit(value(packed.unit)))
-        item_ok = bool(item_ok and declaration and packed and qty is not None and unit
-                       and qty == value(declaration.quantity) == value(packed.quantity)
-                       and unit == normalize_unit(value(declaration.unit)) == normalize_unit(value(packed.unit)))
-        descriptions_ok = bool(descriptions_ok and declaration and packed
-                               and value(item.description) and value(item.description) == value(packed.description) == value(declaration.description)
-                               and value(item.origin) and value(item.origin) == value(declaration.origin))
-        descriptions_known = bool(descriptions_known and declaration and packed and value(item.description)
-                                  and value(packed.description) and value(declaration.description)
-                                  and value(item.origin) and value(declaration.origin))
-        amount, price = value(item.amount), value(item.unit_price)
-        amounts_known = bool(amounts_known and registry and declaration and all(type(x) is Decimal for x in [amount, price, qty, value(declaration.item_value)]))
-        amounts_ok = bool(amounts_ok and declaration and type(qty) is Decimal and type(price) is Decimal
-                          and registry and amount is not None
-                          and evaluate_rule(registry.rule("DV-ITEM-AMOUNT"), exact_product(qty, price), amount) == "PASS"
-                          and amount == value(declaration.item_value))
+                    required=record.meta.document_id, sources=[evidence],
+                    calculation={"line_reference": item_refs[i], "identifier": name})
+        line = {"line_reference": item_refs[i], "match_method": match.method}
+        # A compares only the two sources. B uses an agreed value on a proven link.
+        for fid, names in (("DF-21", ("quantity", "unit")), ("DF-22", ("description",))):
+            left = facts(item, names)
+            right = facts(packed, names) if packed else {}
+            observed = row_sources(record, item, ("item_number", "item_code", *names))
+            if packed:
+                observed.extend(row_sources(packing_record, packed, ("item_code", *names)))
+            known = packed is not None and all(v not in (None, "") for v in (*left.values(), *right.values()))
+            status = "NOT_CHECKED" if not known else "PASS" if left == right else "ERROR"
+            add(fid, "A", status, "Đối chiếu dòng hóa đơn với dòng phiếu đóng gói đã ghép.",
+                sources=observed, calculation=line)
+            if declaration is None:
+                continue
+            declared = facts(declaration, names)
+            if fid == "DF-22":
+                left["origin"] = value(item.origin)
+                declared["origin"] = value(declaration.origin)
+                observed.extend(row_sources(record, item, ("origin",)))
+            comparable = status == "PASS" and all(v not in (None, "") for v in (*left.values(), *declared.values()))
+            add(fid, "B", "NOT_CHECKED" if not comparable else "PASS" if declared == left else "ERROR",
+                "Đối chiếu dòng khai với chứng từ. Thiếu liên kết hoặc nguồn chưa thống nhất thì chưa thể kết luận.",
+                declared=declared, expected=left if status == "PASS" else None, sources=observed, calculation=line)
+
+        if declaration is None:
+            continue
+        amount, price, qty = value(item.amount), value(item.unit_price), value(item.quantity)
+        declared_amount = value(declaration.item_value)
+        known = registry and all(type(x) is Decimal for x in (amount, price, qty, declared_amount))
+        correct = (known and evaluate_rule(registry.rule("DV-ITEM-AMOUNT"), exact_product(qty, price), amount) == "PASS"
+                   and amount == declared_amount)
+        add("DF-26", "B", "NOT_CHECKED" if not known else "PASS" if correct else "ERROR",
+            "Kiểm tra số lượng nhân đơn giá và trị giá khai của dòng hóa đơn.", declared=declared_amount,
+            expected=amount, required=record.meta.document_id, calculation=line,
+            sources=row_sources(record, item, ("item_number", "quantity", "unit_price", "amount")))
     for item in decl_items:
         hs = value(item.hs_code)
         hs_ok = bool(hs_ok and type(hs) is str and re.fullmatch(r"[0-9]{6,10}", hs))
-    goods_sources = []
-    for record, items in [(r, r.invoice.items) for r in invoices] + [(r, r.packing_list.items) for r in packing]:
-        for i, item in enumerate(items):
-            for name in ("item_number", "item_code", "description", "origin", "quantity", "unit", "unit_price", "amount"):
-                source = _source(record, item, name)
-                if source:
-                    source.field_path = f"items[{i}].{name}"
-                    goods_sources.append(source)
-    add("DF-21", "A", "PASS" if item_ok else "ERROR" if item_known else "NOT_CHECKED", "Item quantity/unit checks require unique grounded item and declaration-line references, never row-position guesses.", sources=goods_sources)
-    add("DF-22", "A", "PASS" if descriptions_ok else "ERROR" if descriptions_known else "NOT_CHECKED", "Classification descriptions and origin must reconcile across matched goods evidence; semantic equivalence is not guessed.", sources=goods_sources)
     add("DF-23", "B", "PASS" if hs_ok else "NOT_CHECKED", "HS presence/identifier shape only. The declarant decides classification; legal HS correctness is not certified.")
-    add("DF-26", "B", "PASS" if amounts_ok else "ERROR" if amounts_known else "NOT_CHECKED", "Matched line values must equal quantity times unit price and the declared item amount.", sources=goods_sources)
     if any(item.tax_fields for item in decl_items):
         add("DF-26-TAX", "C", "NOT_CHECKED", "Supplied tax fields require an applicable verified legal/rate rule; arithmetic/HS shape checks cannot certify them.")
     for record in invoices:
@@ -623,7 +657,7 @@ def run_checks(dossier: DossierInput, *, authorized_acceptors: frozenset[str] = 
         add("DF-17", "A", evaluate_rule(registry.rule("DV-INVOICE-TOTAL"), amounts, total) if valid and registry else "NOT_CHECKED",
             "Each Invoice's own line totals must reconcile to its document total; offsetting errors in other invoices cannot cancel it.",
             key="invoice-arithmetic:" + record.meta.document_id, rule="DV-INVOICE-TOTAL",
-            sources=[_source(record, record.invoice, "total_amount"), *(s for s in goods_sources if s.document_id == record.meta.document_id and s.field_path.endswith(".amount"))],
+            sources=[_source(record, record.invoice, "total_amount"), *(s for item in record.invoice.items for s in row_sources(record, item, ("amount",)))],
             expected=exact_sum(amounts) if valid else None, required=record.meta.document_id,
             calculation={"operator": "SUM", "input_field_paths": [f"items[{i}].amount" for i in range(len(amounts))], "version": "exact-decimal:1", "rounding": "NONE"})
 
