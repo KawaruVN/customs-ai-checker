@@ -1,0 +1,16 @@
+# Deterministic data validation only. This registry cannot replace AN priority,
+# source identity, coverage, unit or active-revision gates in OP-AN-DECL:1.
+registry_version: "data-validation:1"
+rules:
+  - rule_id: "DV-INVOICE-TOTAL"
+    version: "1"
+    category: "DATA_VALIDATION"
+    operator: "SUM_EQUALS"
+    source: "MASTER_SPEC.md:24.6; Invoice amount arithmetic"
+    tolerance: "0"
+  - rule_id: "DV-ITEM-AMOUNT"
+    version: "1"
+    category: "DATA_VALIDATION"
+    operator: "DECIMAL_EQUAL"
+    source: "MASTER_SPEC.md:24.6; quantity multiplied by unit price"
+    tolerance: "0"

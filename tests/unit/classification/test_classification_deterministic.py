@@ -63,6 +63,18 @@ def test_commercial_invoice_classification(classifier):
     assert res.document_type == DocumentType.COMMERCIAL_INVOICE
 
 
+@pytest.mark.parametrize("title", ["INVOICE 发票", "Invoice  發票"])
+def test_bilingual_invoice_heading_adds_page_grounded_support(classifier, title):
+    source = create_pdf(f"{title}\nINVOICE NO: 000012\nUNIT PRICE  QTY")
+    result = classifier.classify(source)
+    assert result.document_type == DocumentType.COMMERCIAL_INVOICE
+    assert any(e.page == 1 and e.clue.startswith("INVOICE ") and e.clue[-1] == "票"
+               for e in result.evidence)
+    assert classifier.classify(create_pdf(title)).document_type == DocumentType.UNKNOWN
+    embedded = create_pdf(f"REMARKS: {title}\nINVOICE NO: 000012\nUNIT PRICE  QTY")
+    assert classifier.classify(embedded).document_type == DocumentType.UNKNOWN
+
+
 def test_packing_list_classification(classifier):
     pdf = create_pdf("PACKING LIST with GROSS WEIGHT")
     res = classifier.classify(pdf)

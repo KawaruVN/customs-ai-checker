@@ -33,15 +33,17 @@ from customs_ai.extraction.models import (
     InvoiceItemExtractionResult,
 )
 from customs_ai.extraction.packing_models import PackingListHeaderExtractionResult
+from customs_ai.extraction.transport_models import TransportExtractionResult
 from customs_ai.ingestion.enums import ProcessingStatus
 from customs_ai.ingestion.models import SourceDocument
 
-ExtractionResult = InvoiceHeaderExtractionResult | InvoiceItemExtractionResult | PackingListHeaderExtractionResult
+ExtractionResult = InvoiceHeaderExtractionResult | InvoiceItemExtractionResult | PackingListHeaderExtractionResult | TransportExtractionResult
 _RESULT_ADAPTER = TypeAdapter(ExtractionResult)
 _RESULT_TYPES = {
     (1, "invoice"): InvoiceHeaderExtractionResult,
     (1, "invoice_items"): InvoiceItemExtractionResult,
     (2, "packing_list"): PackingListHeaderExtractionResult,
+    (3, "transport_document"): TransportExtractionResult,
 }
 _INVALID_RESULT = "Invalid extraction result."
 _INVALID_SERIALIZED = "Invalid serialized extraction result."
@@ -69,7 +71,9 @@ def _fresh_result(value: Any) -> ExtractionResult:
     """Revalidate a Python snapshot, including pre-existing nested instances."""
     try:
         result = _RESULT_ADAPTER.validate_python(value)
-        if isinstance(result, PackingListHeaderExtractionResult):
+        if isinstance(result, TransportExtractionResult):
+            model = TransportExtractionResult
+        elif isinstance(result, PackingListHeaderExtractionResult):
             model = PackingListHeaderExtractionResult
         elif isinstance(result, InvoiceHeaderExtractionResult):
             model = InvoiceHeaderExtractionResult
@@ -86,6 +90,10 @@ def _fresh_result(value: Any) -> ExtractionResult:
 
 def result_document_type(result: ExtractionResult) -> DocumentType:
     """Return the persisted result family; never infer it from overlapping fields."""
+    if isinstance(result, TransportExtractionResult):
+        # The wire discriminator identifies one transport family. Bill versus AWB
+        # remains the source classification, never inferred from canonical fields.
+        return DocumentType.BILL_OF_LADING
     if isinstance(result, PackingListHeaderExtractionResult):
         return DocumentType.PACKING_LIST
     if isinstance(result, (InvoiceHeaderExtractionResult, InvoiceItemExtractionResult)):
@@ -291,9 +299,10 @@ def serialize_result(result: ExtractionResult) -> str:
         for candidate, source in zip(data["candidates"], validated.candidates, strict=True):
             candidate["typed_value"] = _encode_value(source.typed_value)
         packing = isinstance(validated, PackingListHeaderExtractionResult)
+        transport = isinstance(validated, TransportExtractionResult)
         envelope = {
-            "format_version": 2 if packing else 1,
-            "result_type": "packing_list" if packing else "invoice" if isinstance(validated, InvoiceHeaderExtractionResult) else "invoice_items",
+            "format_version": 3 if transport else 2 if packing else 1,
+            "result_type": "transport_document" if transport else "packing_list" if packing else "invoice" if isinstance(validated, InvoiceHeaderExtractionResult) else "invoice_items",
             "result": data,
         }
         return json.dumps(envelope, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
@@ -325,12 +334,12 @@ def deserialize_result(serialized: str) -> ExtractionResult:
             if type(candidate) is not dict or "typed_value" not in candidate:
                 raise ValueError(_INVALID_SERIALIZED)
             candidate["typed_value"] = _decode_value(candidate["typed_value"])
-        if model is PackingListHeaderExtractionResult:
+        if model in (PackingListHeaderExtractionResult, TransportExtractionResult):
             if type(data.get("status")) is not str:
                 raise ValueError(_INVALID_SERIALIZED)
             data["status"] = ExtractionStatus(data["status"])
         result = _fresh_result(model.model_validate(data))
-        if model is PackingListHeaderExtractionResult:
+        if model in (PackingListHeaderExtractionResult, TransportExtractionResult):
             expected = json.dumps(json.loads(serialize_result(result)), ensure_ascii=False,
                                   allow_nan=False, sort_keys=True, separators=(",", ":"))
             if wire != expected:

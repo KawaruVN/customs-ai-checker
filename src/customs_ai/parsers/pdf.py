@@ -1,3 +1,4 @@
+from io import BytesIO
 from pathlib import Path
 
 from pypdf import PdfReader
@@ -5,6 +6,18 @@ from pypdf.errors import PdfReadError
 
 from customs_ai.parsers.errors import FileCorruptedError, ParserFailedError, PdfEncryptedError
 from customs_ai.parsers.models import ParsedPdfDocument, ParsedPdfPage
+
+
+def read_native_layout(data: bytes, page_count: int) -> tuple[str, ...] | None:
+    """Read visual rows from a verified byte snapshot, with no OCR fallback."""
+    try:
+        reader = PdfReader(BytesIO(data), strict=False)
+        if reader.is_encrypted or len(reader.pages) != page_count:
+            return None
+        layout = tuple(page.extract_text(extraction_mode="layout") for page in reader.pages)
+        return layout if all(text.strip() for text in layout) else None
+    except (PdfReadError, EOFError, ValueError, TypeError, OverflowError, NotImplementedError):
+        return None
 
 
 class PdfParser:

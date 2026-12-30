@@ -48,6 +48,8 @@ class LocalPaddleVlServiceClient:
         self._validate_loopback(self.config.vlm_local_endpoint)
         self.endpoint = self.config.vlm_local_endpoint
         self.client = client or httpx.Client(
+            trust_env=False,
+            follow_redirects=False,
             timeout=httpx.Timeout(
                 connect=self.config.vlm_connect_timeout_seconds,
                 read=self.config.vlm_read_timeout_seconds,

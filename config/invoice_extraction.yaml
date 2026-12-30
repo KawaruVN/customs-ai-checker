@@ -17,6 +17,7 @@
 headers:
   invoice_number:
     - "INVOICE NO"
+    - "INVOICE NO."
     - "INVOICE NUMBER"
     - "INVOICE #"
     - "INV NO"

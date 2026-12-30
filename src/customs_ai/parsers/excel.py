@@ -1,5 +1,6 @@
 from datetime import datetime
 from pathlib import Path
+from struct import unpack_from
 from typing import Any
 import zipfile
 
@@ -8,6 +9,7 @@ from openpyxl.cell.cell import Cell
 from openpyxl.utils import column_index_from_string, get_column_letter
 from openpyxl.utils.exceptions import InvalidFileException
 
+from customs_ai.ingestion.validator import bounded_ooxml_names
 from customs_ai.parsers.errors import FileCorruptedError, ParserFailedError
 from customs_ai.parsers.models import ParsedCell, ParsedSheet, ParsedWorkbook
 
@@ -18,6 +20,7 @@ class XlsxParser:
     def parse(self, document_id: str, file_path: Path) -> ParsedWorkbook:
         workbook = None
         try:
+            bounded_ooxml_names(file_path)
             workbook = load_workbook(
                 filename=file_path,
                 read_only=False,
@@ -111,13 +114,15 @@ class XlsParser:
             workbook = xlrd.open_workbook(str(file_path), formatting_info=True, on_demand=True)
             sheets: list[ParsedSheet] = []
             for sheet_index in range(workbook.nsheets):
-                worksheet = workbook.sheet_by_index(sheet_index)
+                worksheet, formulas = _read_xls_sheet(workbook, sheet_index, xlrd.biffh)
                 cells: list[ParsedCell] = []
                 for row_index in range(worksheet.nrows):
                     row_length = worksheet.row_len(row_index)
                     for column_index in range(row_length):
                         cell = worksheet.cell(row_index, column_index)
-                        if cell.ctype == xlrd.XL_CELL_EMPTY:
+                        is_formula = (row_index, column_index) in formulas
+                        # With formatting_info, xlrd also emits BLANK records for styles and merged interiors.
+                        if not is_formula and cell.ctype in (xlrd.XL_CELL_EMPTY, xlrd.XL_CELL_BLANK):
                             continue
                         raw_value: Any = cell.value
                         data_type = _xls_cell_type_name(xlrd, cell.ctype)
@@ -135,9 +140,9 @@ class XlsParser:
                                 row=row_index + 1,
                                 column=column_index + 1,
                                 raw_value=raw_value,
-                                displayed_value=raw_value,
-                                data_type=data_type,
-                                is_formula=False,
+                                displayed_value=None if is_formula else raw_value,
+                                data_type="f" if is_formula else data_type,
+                                is_formula=is_formula,
                                 number_format=None,
                             )
                         )
@@ -187,6 +192,34 @@ class XlsParser:
         finally:
             if workbook is not None:
                 workbook.release_resources()
+
+
+def _read_xls_sheet(workbook, sheet_index, biff):
+    """Capture worksheet FORMULA coordinates before xlrd discards their origin."""
+    if workbook.sheet_loaded(sheet_index):
+        raise ParserFailedError()  # Older eager BIFF readers cannot verify provenance.
+    original = workbook.get_record_parts
+    formulas = set()
+    embedded_depth = 0
+
+    def observe_record():
+        nonlocal embedded_depth
+        opcode, size, payload = original()
+        if opcode in biff.bofcodes:
+            embedded_depth += 1
+        elif opcode == biff.XL_EOF and embedded_depth:
+            embedded_depth -= 1
+        elif not embedded_depth and opcode in biff.XL_FORMULA_OPCODES:
+            if size < 4 or len(payload) < 4:
+                raise ValueError("Invalid XLS formula cell record.")
+            formulas.add(unpack_from("<HH", payload))
+        return opcode, size, payload
+
+    workbook.get_record_parts = observe_record
+    try:
+        return workbook.sheet_by_index(sheet_index), formulas
+    finally:
+        workbook.get_record_parts = original
 
 
 def _xls_cell_type_name(xlrd_module: Any, cell_type: int) -> str:

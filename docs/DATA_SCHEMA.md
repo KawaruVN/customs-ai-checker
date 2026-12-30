@@ -234,7 +234,13 @@ The canonical models support Pydantic validation, JSON serialization, JSON re-va
 
 Raw and normalized data must remain distinguishable after serialization, and the `origin` must remain explicit.
 
-## 9. Proposed Arrival / Declaration Extensions — NOT IMPLEMENTED
+## 9. Arrival / Declaration Design Targets
+
+This section records the design targets from the approved documentation amendment.
+The V1 development branch implements a separate subset through `dossier/1`,
+with field and coverage limitations documented in the
+[V1 local workspace guide](V1_LOCAL_WORKSPACE.md). Its contract and storage choices
+are pending independent review in [ADR-005](decisions/ADR-005-local-dossier-workspace.md).
 
 Authority: Owner operational policy OP-AN-DECL v1 in
 [MASTER_SPEC Section 61](../MASTER_SPEC.md), proposed technical decision

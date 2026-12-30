@@ -28,6 +28,7 @@ from customs_ai.extraction.models import (
     ExtractionIssue,
     InvoiceHeaderExtractionResult,
 )
+from customs_ai.parsers.workbook_safety import is_formula as workbook_formula
 from customs_ai.parsers.models import (
     ParsedCell,
     ParsedPdfDocument,
@@ -104,6 +105,7 @@ EXCLUDED_LABEL_PREFIXES = (
 )
 
 DELIM_PATTERN = r"(?:(?P<colon>[ \t]*[:：][ \t]*)|(?P<dash>[ \t]+[-–—][ \t]+)|(?P<eq>[ \t]+=[ \t]+)|(?P<spaces>[ \t]{2,}|\t)|$)"
+_FORMULA_CACHE_METHOD = "blocked_formula_cache"
 
 
 def is_generic_label_header(text: str) -> bool:
@@ -307,9 +309,16 @@ class DeterministicInvoiceHeaderExtractor:
         n = len(line)
 
         while i < n:
-            if self._is_boundary_position(line, i):
+            separated = self._is_boundary_position(line, i)
+            after_empty_label = bool(boundaries and boundaries[-1].is_target and i == boundaries[-1].val_start)
+            if separated or after_empty_label:
                 boundary, next_i = self._match_boundary_at_position(line, i)
-                if boundary is not None:
+                # Native PDFs may collapse adjacent columns to one space. A
+                # second explicit key plus colon supplies a boundary when
+                # the first key has no value in between.
+                if boundary is not None and (separated or (
+                    boundary.alias is not None and line[i:next_i].rstrip().endswith((":", "："))
+                )):
                     boundaries.append(boundary)
                     # If the value following this boundary begins with an expression '=',
                     # it is opaque content: do not search for any further boundaries inside it.
@@ -439,7 +448,7 @@ class DeterministicInvoiceHeaderExtractor:
         """Returns (raw_value_str, typed_value) preserving full source evidence and native types."""
         raw = cell.raw_value
         disp = cell.displayed_value
-        if cell.is_formula or (isinstance(raw, str) and raw.strip().startswith("=")):
+        if workbook_formula(cell):
             return (str(raw).strip() if raw is not None else ""), raw
 
         # String representation of raw evidence
@@ -489,7 +498,7 @@ class DeterministicInvoiceHeaderExtractor:
 
             for cell in sorted_cells:
                 # Formula cells or expression text must never act as a label source
-                if cell.is_formula or (isinstance(cell.raw_value, str) and cell.raw_value.strip().startswith("=")):
+                if workbook_formula(cell):
                     continue
 
                 text_clean, cell_typed = self._format_cell_representation(cell)
@@ -550,9 +559,10 @@ class DeterministicInvoiceHeaderExtractor:
                                     target = grid.get((cell.row, cell.column + col_offset))
                                     if target is not None:
                                         target_str, target_typed = self._format_cell_representation(target)
-                                        if target_str:
+                                        blocked_cache = workbook_formula(target) and not target_str.startswith("=")
+                                        if target_str or blocked_cache:
                                             # If target cell is another label or generic header, STOP!
-                                            if self.is_any_known_label(target_str):
+                                            if not blocked_cache and self.is_any_known_label(target_str):
                                                 break
 
                                             candidates.append(
@@ -564,7 +574,7 @@ class DeterministicInvoiceHeaderExtractor:
                                                     sheet=sheet.name,
                                                     cell=target.coordinate,
                                                     confidence=conf,
-                                                    extraction_method="deterministic_header",
+                                                    extraction_method=_FORMULA_CACHE_METHOD if blocked_cache else "deterministic_header",
                                                     typed_value=target_typed,
                                                 )
                                             )
@@ -577,9 +587,10 @@ class DeterministicInvoiceHeaderExtractor:
                                         target = grid.get((cell.row + row_offset, cell.column))
                                         if target is not None:
                                             target_str, target_typed = self._format_cell_representation(target)
-                                            if target_str:
+                                            blocked_cache = workbook_formula(target) and not target_str.startswith("=")
+                                            if target_str or blocked_cache:
                                                 # If target cell is another label or generic header, STOP!
-                                                if self.is_any_known_label(target_str):
+                                                if not blocked_cache and self.is_any_known_label(target_str):
                                                     break
 
                                                 candidates.append(
@@ -591,7 +602,7 @@ class DeterministicInvoiceHeaderExtractor:
                                                         sheet=sheet.name,
                                                         cell=target.coordinate,
                                                         confidence=conf,
-                                                        extraction_method="deterministic_header",
+                                                        extraction_method=_FORMULA_CACHE_METHOD if blocked_cache else "deterministic_header",
                                                         typed_value=target_typed,
                                                     )
                                                 )
@@ -621,12 +632,9 @@ class DeterministicInvoiceHeaderExtractor:
 
             for c in field_cands:
                 raw = c.raw_value.strip()
-                if not raw:
-                    continue
-
                 # Conservative formula policy: unexecuted formula expressions starting with '='
                 # must not be treated as business values for ANY field.
-                if raw.startswith("="):
+                if raw.startswith("=") or c.extraction_method == _FORMULA_CACHE_METHOD:
                     has_unparseable = True
                     issues.append(
                         ExtractionIssue(
@@ -636,6 +644,8 @@ class DeterministicInvoiceHeaderExtractor:
                             is_review_required=True,
                         )
                     )
+                    continue
+                if not raw:
                     continue
 
                 if field_path in NUMERIC_HEADER_FIELDS:
@@ -782,6 +792,8 @@ class DeterministicInvoiceHeaderExtractor:
     def extract(
         self,
         document: ParsedPdfDocument | ResolvedPdfDocument | ParsedWorkbook,
+        *,
+        native_layout_candidates: tuple[ExtractionCandidate, ...] = (),
     ) -> InvoiceHeaderExtractionResult:
         """Extract invoice header fields deterministically from parsed or resolved document."""
         if isinstance(document, ParsedPdfDocument):
@@ -799,6 +811,7 @@ class DeterministicInvoiceHeaderExtractor:
                 )
             pages_data = [(p.page, p.text, None, False) for p in document.pages]
             candidates, issues = self._extract_pdf(document.document_id, pages_data)
+            candidates.extend(native_layout_candidates)
 
         elif isinstance(document, ResolvedPdfDocument):
             doc_issues: list[ExtractionIssue] = []

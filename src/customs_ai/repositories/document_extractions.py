@@ -63,8 +63,11 @@ def _snapshot(request, model):
 
 
 def _compatible(result, source_type) -> bool:
+    if result_document_type(result) == DocumentType.BILL_OF_LADING:
+        return source_type in {DocumentType.BILL_OF_LADING.value, DocumentType.AIR_WAYBILL.value}
     packing = result_document_type(result) == DocumentType.PACKING_LIST
-    return source_type == DocumentType.PACKING_LIST.value if packing else source_type != DocumentType.PACKING_LIST.value
+    return source_type == DocumentType.PACKING_LIST.value if packing else source_type not in {
+        DocumentType.PACKING_LIST.value, DocumentType.BILL_OF_LADING.value, DocumentType.AIR_WAYBILL.value}
 
 
 def _record(row: sqlite3.Row) -> ExtractionRecord:
@@ -81,7 +84,8 @@ def _record(row: sqlite3.Row) -> ExtractionRecord:
         # Classification is mutable; historical envelopes keep their own family.
         # Known application methods provide an additional stored consistency check.
         expected_family = {"packing_extraction_service": DocumentType.PACKING_LIST,
-                           "invoice_extraction_service": DocumentType.COMMERCIAL_INVOICE}.get(values["extraction_method"])
+                           "invoice_extraction_service": DocumentType.COMMERCIAL_INVOICE,
+                           "transport_extraction_service": DocumentType.BILL_OF_LADING}.get(values["extraction_method"])
         if expected_family is not None and result_document_type(values["result"]) != expected_family:
             raise ValueError("Incompatible stored extraction method/type")
         return ExtractionRecord.model_validate(values)

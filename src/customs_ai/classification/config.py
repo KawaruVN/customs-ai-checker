@@ -17,6 +17,7 @@ class ClueConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
     strong: list[str]
     supporting: list[str]
+    pdf_supporting_headings: list[str] = Field(default_factory=list)
 
 
 class DocumentClassificationConfig(BaseModel):

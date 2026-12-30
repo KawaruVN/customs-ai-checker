@@ -2,6 +2,7 @@
 import re
 
 from customs_ai.classification.config import DocumentClassificationConfig
+from customs_ai.classification.document_purpose import DocumentPurpose, document_purpose, visible_text
 from customs_ai.classification.enums import ClassificationMethod, DocumentType
 from customs_ai.classification.models import (
     ClassificationEvidence,
@@ -18,6 +19,7 @@ class DeterministicClassifier:
         self._compiled_clues: dict[str, dict[str, list[tuple[str, float, re.Pattern]]]] = {
             dt.value: {"strong": [], "supporting": []} for dt in DocumentType
         }
+        self._pdf_headings: dict[str, list[tuple[str, str]]] = {}
 
         # Precompile all clue regular expressions
         for dt_key, clue_config in self.config.clues.items():
@@ -31,6 +33,8 @@ class DeterministicClassifier:
                 self._compiled_clues[dt_key]["supporting"].append(
                     (clue, self.config.settings.supporting_weight, pattern)
                 )
+            for heading in clue_config.pdf_supporting_headings:
+                self._pdf_headings.setdefault(normalize_text(heading), []).append((dt_key, heading))
 
     def classify(
         self, parsed_doc: ParsedDocument | ResolvedPdfDocument, filename: str | None = None
@@ -39,6 +43,18 @@ class DeterministicClassifier:
         scores: dict[str, float] = {dt.value: 0.0 for dt in DocumentType}
         evidences: list[ClassificationEvidence] = []
         found_clues: set[tuple[str, str]] = set()
+
+        def record_clue(dt_key, clue, weight, page, sheet, cell) -> None:
+            # A specific clue only contributes to a type's score once.
+            dedup_key = (dt_key, clue)
+            if dedup_key in found_clues:
+                return
+            found_clues.add(dedup_key)
+            scores[dt_key] = min(1.0, round(scores[dt_key] + weight, 10))
+            evidences.append(ClassificationEvidence(
+                target_document_type=DocumentType(dt_key), clue=clue, weight=weight,
+                page=page, sheet=sheet, cell=cell,
+            ))
 
         def _evaluate_text(
             text: str, page: int | None = None, sheet: str | None = None, cell: str | None = None
@@ -49,23 +65,11 @@ class DeterministicClassifier:
             for dt_key, compiled_groups in self._compiled_clues.items():
                 for clue, weight, pattern in compiled_groups["strong"] + compiled_groups["supporting"]:
                     if pattern.search(norm_text):
-                        # Ensure deduplication: a specific clue only contributes to a type's score once
-                        dedup_key = (dt_key, clue)
-                        if dedup_key in found_clues:
-                            continue
-                        found_clues.add(dedup_key)
-                        
-                        scores[dt_key] = min(1.0, round(scores[dt_key] + weight, 10))
-                        evidences.append(
-                            ClassificationEvidence(
-                                target_document_type=DocumentType(dt_key),
-                                clue=clue,
-                                weight=weight,
-                                page=page,
-                                sheet=sheet,
-                                cell=cell,
-                            )
-                        )
+                        record_clue(dt_key, clue, weight, page, sheet, cell)
+            if page is not None:
+                for line in text.splitlines():
+                    for dt_key, heading in self._pdf_headings.get(normalize_text(line), ()):
+                        record_clue(dt_key, heading, self.config.settings.supporting_weight, page, None, None)
 
         # 1. Evaluate PDF Text
         if isinstance(parsed_doc, (ParsedPdfDocument, ResolvedPdfDocument)):
@@ -93,6 +97,13 @@ class DeterministicClassifier:
         else:
             final_dt = DocumentType(top_dt_key)
             final_conf = round(top_score, 10)
+
+        if final_dt in {DocumentType.BILL_OF_LADING, DocumentType.AIR_WAYBILL}:
+            purpose = document_purpose(visible_text(parsed_doc))
+            # Clues remain hints when an exact heading is missing. An explicit
+            # conflicting purpose overrides even a high-scoring transport hint.
+            if purpose is not None and purpose.value != final_dt.value:
+                final_dt = DocumentType.UNKNOWN
 
         # Return evidence (Retain all evidence if UNKNOWN so humans can review conflicting clues)
         filtered_evidence = (

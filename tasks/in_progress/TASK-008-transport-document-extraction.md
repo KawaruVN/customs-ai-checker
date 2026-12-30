@@ -8,7 +8,7 @@ Reviewer: Antigravity — Independent Technical Reviewer / QA
 Owner / Final Approver: Project Leader (ChatGPT)  
 Created: 2026-10-29  
 Dependencies: TASK-007 DONE; documentation amendment closed (commit c8032cc); separate implementation authorization required for TASK-008A<br>
-Children: TASK-008A..TASK-008E (ALL TODO)  
+Children: TASK-008A..TASK-008E implemented on the V1 review branch; independent review pending<br>
 Reported Baseline: 1422 passed / 0 failed / 0 skipped / 2 warnings (Python 3.13.14, pytest 9.1.1); not rerun by the docs-only amendment
 
 ---
@@ -29,7 +29,7 @@ classified BILL_OF_LADING or AIR_WAYBILL
 → production application orchestration
 ```
 
-The current authorization is **documentation amendment only**; no TASK-008A implementation is authorized by this amendment. TASK-008A remains TODO until independent review → Project Leader assessment → Owner commit/push → Leader remote verification → Owner merge → closure, followed by separate development authorization. Each later child requires its predecessor to be approved and merged plus explicit authorization before implementation.
+Docs amendment closure was verified on fetched origin/main (`df9cf1b`). The Owner later authorized integrated V1 development and assigned Gemini to review the completed branch. Implementation evidence for TASK-008A–E is in the [V1 developer handoff](../../reviews/V1-DEVELOPER-HANDOFF.md). The original child sequence below records the design dependencies.
 
 Extraction success is a technical result, not declaration correctness, document reconciliation or shipment PASS. The approved Owner operational source policy is recorded in [ADR-004](../../docs/decisions/ADR-004-arrival-declaration-source-policy.md); its proposed downstream contracts and coverage are in the [source matrix](../../docs/DECLARATION_FIELD_SOURCE_MATRIX.md) and [document inventory](../../docs/DOCUMENT_INVENTORY.md). This epic supplies B/L/AWB evidence without implementing that policy engine.
 
@@ -96,11 +96,11 @@ Extraction success is a technical result, not declaration correctness, document 
 
 | Child | Status | Scope | Dependencies |
 |---|---|---|---|
-| **TASK-008A** | TODO | Transport foundation, multilingual aliases (EN/VI/ZH), typed contracts & tests | Completed TASK-007; documentation amendment review, merge and closure; separate authorization |
-| **TASK-008B** | TODO | Deterministic B/L and AWB header extraction (PDF, XLSX, XLS) | TASK-008A approved & merged |
-| **TASK-008C** | TODO | Container/seal references, multi-value extraction & context safety | TASK-008B approved & merged |
-| **TASK-008D** | TODO | Transport extraction service & reviewed versioned persistence (envelope v3) | TASK-008C approved & merged |
-| **TASK-008E** | TODO | Production-path integration, security boundaries & full regression | TASK-008D approved & merged |
+| **TASK-008A** | Review pending | Transport foundation, multilingual aliases (EN/VI/ZH), typed contracts & tests | TASK-007 DONE; amendment closure df9cf1b |
+| **TASK-008B** | Review pending | Deterministic B/L and AWB header extraction (PDF, XLSX, XLS) | TASK-008A |
+| **TASK-008C** | Review pending | Container/seal references, multi-value extraction & context safety | TASK-008B |
+| **TASK-008D** | Review pending | Transport extraction service and versioned persistence (envelope v3) | TASK-008C and exact kind gate |
+| **TASK-008E** | Review pending | Production-path integration, security boundaries & full regression | TASK-008D |
 
 Each child task requires its own independent review, Project Leader approval, and pull request merge before work on the subsequent child may commence.
 
@@ -158,4 +158,4 @@ After TASK-008A..E close sequentially, the planned order is TASK-016 AN/evidence
 
 ## 7. DOCS AMENDMENT STATE
 
-Docs amendment is CLOSED (committed directly to `main` by Owner without PR, commit `c8032cc507a658e76fd7dc481ac683f8e61c428d`). Epic status remains IN_PROGRESS; all five children remain TODO. TASK-008A is the next authorized scope upon separate implementation start by Codex. The 1422-test figure is a reported pre-task baseline, not a test run performed by this amendment. Design walkthroughs of ADR-004 are not runtime test PASS evidence.
+Docs amendment is CLOSED (Owner commit `c8032cc507a658e76fd7dc481ac683f8e61c428d`, closure `df9cf1b`). The epic remains IN_PROGRESS. TASK-008A independently ran its pristine baseline and recorded 1422 passed, zero failed/skipped, two warnings in 47.70s. The V1 branch implements the GAP-CLASSIFIER-008 dependency as a transport service gate. Gemini's review of that gate and the integrated test results is pending.

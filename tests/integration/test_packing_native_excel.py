@@ -136,14 +136,19 @@ def test_actual_multilingual_excel_preserves_all_headers_items_and_v2_sqlite(pac
     assert result.packing_list.gross_weight.normalized_value != result.packing_list.items[0].gross_weight.normalized_value
 
 
-def test_actual_xls_formula_limit_is_visible_without_inventing_formula_provenance(packing_pipeline):
+def test_actual_xls_formula_requires_review_without_inventing_expression(packing_pipeline):
     import xlwt
     rows = _rows()
     rows[20][4] = xlwt.Formula("1+1")  # BIFF cache emitted by xlwt is empty, not evaluated.
-    _, result, parsed = _run(packing_pipeline, packing_pipeline.xls(rows))
+    source, result, parsed = _run(packing_pipeline, packing_pipeline.xls(rows))
     quantity = next(cell for cell in parsed.sheets[0].cells if cell.coordinate == "E21")
-    assert quantity.raw_value == "" and quantity.displayed_value == ""
-    assert quantity.is_formula is False  # The approved XLS contract has no expression metadata.
+    assert quantity.raw_value == "" and quantity.displayed_value is None
+    assert quantity.is_formula and quantity.data_type == "f"
+    assert result.status == ExtractionStatus.NEEDS_REVIEW
+    assert any(issue.code == "OPAQUE_PACKING_FORMULA" and issue.is_review_required for issue in result.issues)
+    assert any(candidate.source_document_id == source.document_id and candidate.sheet == "Packing Data"
+               and candidate.cell == "E21" and candidate.raw_value == "" and candidate.typed_value is None
+               for candidate in result.candidates)
     assert result.packing_list.items[0].quantity is None
     assert result.packing_list.items[0].gross_weight.normalized_value == Decimal("12.50")
     assert result.packing_list.items[1].quantity.normalized_value == Decimal("2.50")
